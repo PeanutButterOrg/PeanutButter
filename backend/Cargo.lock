@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "peanutbutter"
-version = "0.3.28"
+version = "0.3.29"
 dependencies = [
  "argon2",
  "async-graphql",
