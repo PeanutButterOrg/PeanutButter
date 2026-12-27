@@ -650,24 +650,67 @@ pub async fn search_and_ingest(
     }
 
     let jobs: Vec<_> = jobs.into_iter().take(limit).collect();
-    let out: Vec<Uuid> = stream::iter(jobs)
-        .map(|(tmdb_id, media)| {
-            let ctx = ctx.clone();
-            async move {
-                match fetch_details_explicit(&ctx, tmdb_id, &media).await {
-                    Ok(uuid) => Some(uuid),
-                    Err(e) => {
-                        warn!(tmdb_id, media = %media, error = %e, "TMDB search ingest failed");
-                        None
+    // Titles already in the catalog are used as they are (their own refresh
+    // keeps them current): asking TMDB for up to 20 full records again on
+    // every search is what made searching slow.
+    let known = catalog_ids(ctx, &jobs).await?;
+    let mut out: Vec<Uuid> = known.values().copied().collect();
+    let missing: Vec<(i32, String)> = jobs.into_iter().filter(|j| !known.contains_key(j)).collect();
+    if missing.is_empty() {
+        return Ok(out);
+    }
+
+    // New ones are stored on their own task: the answer waits for them only a
+    // moment (longer when there's nothing else to show), the rest land in the
+    // catalog for the next search.
+    let wait = if out.is_empty() { SEARCH_WAIT_EMPTY } else { SEARCH_WAIT };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        stream::iter(missing)
+            .for_each_concurrent(TMDB_CONCURRENCY.min(8), |(tmdb_id, media)| {
+                let (ctx, tx) = (ctx.clone(), tx.clone());
+                async move {
+                    match fetch_details_explicit(&ctx, tmdb_id, &media).await {
+                        Ok(id) => {
+                            let _ = tx.send(id);
+                        }
+                        Err(e) => warn!(tmdb_id, media = %media, error = %e, "TMDB search ingest failed"),
                     }
                 }
-            }
-        })
-        .buffer_unordered(TMDB_CONCURRENCY.min(8))
-        .filter_map(|id| async move { id })
-        .collect()
-        .await;
+            })
+            .await;
+    });
+    let _ = tokio::time::timeout(wait, async {
+        while let Some(id) = rx.recv().await {
+            out.push(id);
+        }
+    })
+    .await;
     Ok(out)
+}
+
+/// How long a search waits for titles the catalog doesn't have yet.
+const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+const SEARCH_WAIT_EMPTY: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Catalog ids of these TMDB titles, for the ones already stored.
+async fn catalog_ids(
+    ctx: &IngestContext,
+    jobs: &[(i32, String)],
+) -> Result<std::collections::HashMap<(i32, String), Uuid>> {
+    let ids: Vec<i32> = jobs.iter().map(|(id, _)| *id).collect();
+    let rows: Vec<(Uuid, i32, String)> =
+        sqlx::query_as("SELECT id, tmdb_id, kind FROM titles WHERE tmdb_id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&ctx.pool)
+            .await?;
+    // Movie and TV ids are separate series of numbers: match the kind too.
+    let known: std::collections::HashMap<(i32, String), Uuid> = rows
+        .into_iter()
+        .map(|(id, tmdb_id, kind)| ((tmdb_id, refresh_media(&kind).to_string()), id))
+        .collect();
+    Ok(known.into_iter().filter(|(k, _)| jobs.contains(k)).collect())
 }
 
 /// Fill missing seasons / trailers / art for a catalog title from TMDB.

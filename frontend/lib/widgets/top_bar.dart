@@ -214,13 +214,21 @@ class _TabState extends State<_Tab> {
                 // Focus (or the pointer) wins over selection, so a selected
                 // tab still shows focus arriving: a longer, thicker white line;
                 // selected alone is the shorter amber one.
-                AnimatedContainer(
-                  duration: PbMotion.fast,
-                  height: (_focus || _hover) ? 3 : 2,
-                  width: (_focus || _hover) ? 30 : (widget.selected ? 22 : 0),
-                  decoration: BoxDecoration(
-                    color: (_focus || _hover || !widget.selected) ? PbColors.text : PbColors.primary,
-                    borderRadius: BorderRadius.circular(2),
+                // In a space of its own height: lighting up moves nothing below.
+                SizedBox(
+                  height: 3,
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    widthFactor: 1,
+                    child: AnimatedContainer(
+                      duration: PbMotion.fast,
+                      height: (_focus || _hover) ? 3 : 2,
+                      width: (_focus || _hover) ? 30 : (widget.selected ? 22 : 0),
+                      decoration: BoxDecoration(
+                        color: (_focus || _hover || !widget.selected) ? PbColors.text : PbColors.primary,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
                   ),
                 ),
               ],

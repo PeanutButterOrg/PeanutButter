@@ -1,7 +1,6 @@
 package app.peanutbutter.tv.ui
 
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -28,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Favorite
@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -55,7 +56,6 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -95,6 +95,8 @@ import app.peanutbutter.tv.ui.compose.PosterCard
 import app.peanutbutter.tv.ui.compose.Top10Tile
 import app.peanutbutter.tv.ui.compose.WideCard
 import app.peanutbutter.tv.ui.compose.pbClick
+import app.peanutbutter.tv.ui.compose.pbDrawScale
+import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -138,25 +140,37 @@ fun HomeScreen(state: HomeState, actions: HomeActions) {
     val topBarPx = with(LocalDensity.current) { PbSize.topBarHeightTv.roundToPx() }
     val tabs = remember { List(3) { FocusRequester() } }
     val play = remember { FocusRequester() }
+    var moving by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var focusedOnce by remember { mutableStateOf(false) }
 
+    // Back: up to the section's tab, the rows staying where they are; Down
+    // carries on from the card you left.
     LaunchedEffect(state.toTop) {
-        if (state.toTop == 0) return@LaunchedEffect
-        list.animateScrollToItem(0)
-        tabs[tabIndex(state.section)].requestFocus()
+        if (state.toTop > 0) tabs[tabIndex(state.section)].requestFocus()
+    }
+    // Another section starts at its top.
+    var shownSection by remember { mutableStateOf(state.section) }
+    LaunchedEffect(state.section) {
+        if (shownSection != state.section) {
+            shownSection = state.section
+            list.scrollToItem(0)
+        }
     }
 
     Box(Modifier.fillMaxSize().background(PbColors.ground)) {
         val layout = state.layout
         val nav = remember(state.section) { RowNav() }
         val shelfOffset = if (layout?.hero.isNullOrEmpty()) 0 else 1
+        val shelves = remember(layout) { layout?.shelves.orEmpty().filter { it.items.isNotEmpty() } }
         nav.moveTo = { spot ->
             nav.pending = spot
-            scope.launch {
+            nav.last = spot
+            moving?.cancel()
+            moving = scope.launch {
                 fun focus() = runCatching {
                     when {
                         spot.row < 0 -> play.requestFocus()
-                        spot.seeAll -> nav.seeAll(spot.row).requestFocus()
+                        spot.onArrow -> nav.arrow(spot.row).requestFocus()
                         else -> nav.cards(spot.row).requestFocus()
                     }
                 }.isSuccess
@@ -166,7 +180,7 @@ fun HomeScreen(state: HomeState, actions: HomeActions) {
                     else list.animateScrollToItem(index, -topBarPx)
                 }
                 // Focus moves at once when the row is on screen (one frame lets
-                // a pending See all become focusable); the scroll runs alongside.
+                // a pending arrow become focusable); the scroll runs alongside.
                 // An off-screen row is only laid out once the scroll brings it in.
                 withFrameNanos { }
                 val laidOut = list.layoutInfo.visibleItemsInfo.any { it.index == index }
@@ -184,31 +198,50 @@ fun HomeScreen(state: HomeState, actions: HomeActions) {
         CompositionLocalProvider(LocalBringIntoViewSpec provides NoScroll) {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize()) {
                 if (layout != null && layout.hero.isNotEmpty()) {
-                    item(key = "hero-${state.section}") {
+                    item(key = "hero-${state.section}", contentType = "hero") {
                         Hero(
                             state, layout, actions, play, tabs[tabIndex(state.section)],
-                            onFocus = { if (it) scope.launch { list.animateScrollToItem(0) } },
-                            onDown = { if (layout.shelves.any { it.items.isNotEmpty() }) nav.moveTo(Spot(0, seeAll = true)) },
+                            onFocus = {
+                                if (it) {
+                                    nav.last = Spot(-1, onArrow = false)
+                                    if (nav.pending == null) scope.launch { list.animateScrollToItem(0) }
+                                }
+                            },
+                            onDown = { if (shelves.isNotEmpty()) nav.moveTo(Spot(0, onArrow = true)) },
                         )
                     }
                 }
-                val shelves = layout?.shelves.orEmpty().filter { it.items.isNotEmpty() }
-                itemsIndexed(shelves, key = { _, s -> "${state.section}-${s.title}" }) { i, shelf ->
-                    val index = i + if (layout?.hero.isNullOrEmpty()) 0 else 1
+                itemsIndexed(
+                    shelves,
+                    key = { _, s -> "${state.section}-${s.title}" },
+                    contentType = { _, s -> s.style },
+                ) { i, shelf ->
                     Shelf(
                         shelf, actions, nav,
                         row = i,
                         lastRow = shelves.lastIndex,
                         hasHero = shelfOffset == 1,
                     ) { focused ->
-                        if (focused) scope.launch { list.animateScrollToItem(index, -topBarPx) }
+                        if (focused) {
+                            nav.last = Spot(i, onArrow = false)
+                            // A D-pad move is already scrolling the row in; one scroll is enough.
+                            if (nav.pending == null) scope.launch { list.animateScrollToItem(i + shelfOffset, -topBarPx) }
+                        }
                     }
                 }
                 item { Spacer(Modifier.height(64.dp)) }
             }
         }
-        val scrolled = list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 120
-        TopBar(state, actions, tabs, scrolled, down = if (layout?.hero.isNullOrEmpty()) FocusRequester.Default else play)
+        // Derived, so scrolling redraws the bar only when it turns on or off
+        // (read directly, every scrolled pixel rebuilt the whole screen).
+        val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 120 } }
+        TopBar(state, actions, tabs, { scrolled }) {
+            when {
+                nav.last.row >= 0 && nav.last.row <= shelves.lastIndex -> nav.moveTo(nav.last)
+                shelfOffset == 1 -> nav.moveTo(Spot(-1, onArrow = false))
+                shelves.isNotEmpty() -> nav.moveTo(Spot(0, onArrow = false))
+            }
+        }
         if (state.loading) {
             Box(
                 Modifier.fillMaxSize().padding(top = PbSize.topBarHeightTv).background(PbColors.ground),
@@ -241,20 +274,24 @@ private fun TopBar(
     state: HomeState,
     actions: HomeActions,
     tabs: List<FocusRequester>,
-    scrolled: Boolean,
-    down: FocusRequester,
+    scrolled: () -> Boolean,
+    onDown: () -> Unit,
 ) {
-    // The bar sits over the hero, so Down is routed: geometric search from it found nothing.
-    val toContent = Modifier.focusProperties { this.down = down }
-    val scrim by animateFloatAsState(if (scrolled) 1f else 0f, tween(180), label = "scrim")
+    val toContent = Modifier
+    val scrim = animateFloatAsState(if (scrolled()) 1f else 0f, tween(180), label = "scrim")
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .height(PbSize.topBarHeightTv)
-            // A shade that fades out below the bar, not a solid strip.
-            .pbHeaderShade(scrim)
+            .pbHeaderShade { scrim.value }
             .onFocusChanged { state.inTopBar = it.hasFocus }
+            // The bar floats over the rows, so Down is routed: geometric search from it found nothing.
+            .onPreviewKeyEvent { e ->
+                if (e.key != Key.DirectionDown) return@onPreviewKeyEvent false
+                if (e.type == KeyEventType.KeyDown) onDown()
+                true
+            }
             .focusRestorer { tabs[tabIndex(state.section)] }
             .padding(horizontal = gutter),
     ) {
@@ -277,11 +314,12 @@ private fun TopBar(
 @Composable
 private fun HeaderIcon(icon: ImageVector, modifier: Modifier, tint: Color = PbColors.text, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.1f else 1f, tween(120), label = "icon")
+    val scale = animateFloatAsState(if (focused) 1.1f else 1f, tween(120), label = "icon")
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer()
+            .pbDrawScale { scale.value }
             .size(48.dp)
             .pbClick({ focused = it }, onClick)
             .background(if (focused) PbColors.focus.copy(alpha = 0.22f) else Color.Transparent, CircleShape)
@@ -296,11 +334,12 @@ private fun HeaderIcon(icon: ImageVector, modifier: Modifier, tint: Color = PbCo
 private fun DeviceSquare(modifier: Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(9.dp)
-    val scale by animateFloatAsState(if (focused) 1.1f else 1f, tween(120), label = "square")
+    val scale = animateFloatAsState(if (focused) 1.1f else 1f, tween(120), label = "square")
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .scale(scale)
+            .graphicsLayer()
+            .pbDrawScale { scale.value }
             .size(38.dp)
             .pbClick({ focused = it }, onClick)
             .background(Brush.linearGradient(listOf(Color(0xFFF0BC72), PbColors.primary)), shape)
@@ -321,7 +360,7 @@ private fun Hero(
     play: FocusRequester,
     tab: FocusRequester,
     onFocus: (Boolean) -> Unit,
-    /** Down from the buttons: the first row's See all. */
+    /** Down from the buttons: the first row's arrow. */
     onDown: () -> Unit,
 ) {
     var index by remember(layout) { mutableIntStateOf(0) }
@@ -335,12 +374,13 @@ private fun Hero(
         index = (index + 1) % items.size
     }
     val heroHeight = heroHeight()
+    val screenWidth = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
     Box(Modifier.fillMaxWidth().height(heroHeight)) {
             Crossfade(item, animationSpec = tween(900), label = "hero") { slide ->
                 PbImage(
                     slide.backdropUrl?.takeIf { it.isNotBlank() } ?: slide.posterUrl,
                     Modifier.fillMaxSize(),
-                    widthDp = 960.dp,
+                    widthDp = screenWidth,
                     heightDp = heroHeight,
                     alignment = Alignment.TopCenter,
                 )
@@ -436,20 +476,22 @@ private fun HeroCopy(item: TitleItem, eyebrow: String) {
 
 // ---- Shelves --------------------------------------------------------------
 
-/** Where the remote can land on Home: a row's See all or its cards; row -1 is the hero. */
-private data class Spot(val row: Int, val seeAll: Boolean)
+/** Where the remote can land on Home: a row's arrow or its cards; row -1 is the hero. */
+private data class Spot(val row: Int, val onArrow: Boolean)
 
 /**
- * Up and Down on Home, as on the desktop's TV build: hero → row 1's See all
- * → row 1's cards → row 2's See all → … and back up the same way.
+ * Up and Down on Home, as on the desktop's TV build: hero → row 1's arrow
+ * → row 1's cards → row 2's arrow → … and back up the same way.
  */
 private class RowNav {
-    private val seeAlls = mutableMapOf<Int, FocusRequester>()
+    private val arrows = mutableMapOf<Int, FocusRequester>()
     private val rows = mutableMapOf<Int, FocusRequester>()
-    fun seeAll(row: Int) = seeAlls.getOrPut(row) { FocusRequester() }
+    fun arrow(row: Int) = arrows.getOrPut(row) { FocusRequester() }
     fun cards(row: Int) = rows.getOrPut(row) { FocusRequester() }
-    /** Where focus is moving (that row's See all may take focus while it arrives). */
+    /** Where focus is moving (that row's arrow may take focus while it arrives). */
     var pending by mutableStateOf<Spot?>(null)
+    /** Where the remote last was, so Down from the top bar goes back there. */
+    var last = Spot(-1, onArrow = false)
     /** Scrolls the row in (it may not be laid out yet), then focuses the spot. */
     var moveTo: (Spot) -> Unit = {}
 }
@@ -466,20 +508,20 @@ private fun Shelf(
     onFocus: (Boolean) -> Unit,
 ) {
     var rowFocused by remember { mutableStateOf(false) }
-    fun handle(e: androidx.compose.ui.input.key.KeyEvent, fromSeeAll: Boolean): Boolean {
+    fun handle(e: androidx.compose.ui.input.key.KeyEvent, fromArrow: Boolean): Boolean {
         if (e.type != KeyEventType.KeyDown) return false
         val target = when (e.key) {
-            // See all: Up to the row above's cards (or the hero); cards: Up to their See all.
+            // Arrow: Up to the row above's cards (or the hero); cards: Up to their arrow.
             Key.DirectionUp -> when {
-                !fromSeeAll -> Spot(row, seeAll = true)
-                row > 0 -> Spot(row - 1, seeAll = false)
-                hasHero -> Spot(-1, seeAll = false)
+                !fromArrow -> Spot(row, onArrow = true)
+                row > 0 -> Spot(row - 1, onArrow = false)
+                hasHero -> Spot(-1, onArrow = false)
                 else -> return false
             }
-            // See all: Down into its cards; cards: Down to the next row's See all.
+            // Arrow: Down into its cards; cards: Down to the next row's arrow.
             Key.DirectionDown -> when {
-                fromSeeAll -> Spot(row, seeAll = false)
-                row < lastRow -> Spot(row + 1, seeAll = true)
+                fromArrow -> Spot(row, onArrow = false)
+                row < lastRow -> Spot(row + 1, onArrow = true)
                 else -> return true
             }
             else -> return false
@@ -497,19 +539,22 @@ private fun Shelf(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = gutter, end = gutter - 12.dp),
+            modifier = Modifier.padding(start = gutter, end = gutter),
         ) {
-            BasicText(shelf.title, style = PbType.h2, modifier = Modifier.weight(1f))
-            Spacer(Modifier.width(6.dp))
-            SeeAll(
-                reachable = rowFocused || nav.pending == Spot(row, seeAll = true),
+            BasicText(shelf.title, style = PbType.h2)
+            Spacer(Modifier.width(4.dp))
+            RowArrow(
+                reachable = { rowFocused || nav.pending == Spot(row, onArrow = true) },
                 modifier = Modifier
-                    .focusRequester(nav.seeAll(row))
-                    .focusProperties { left = nav.cards(row) }
-                    .onPreviewKeyEvent { handle(it, fromSeeAll = true) },
+                    .focusRequester(nav.arrow(row))
+                    .focusProperties {
+                        left = FocusRequester.Cancel
+                        right = nav.cards(row)
+                    }
+                    .onPreviewKeyEvent { handle(it, fromArrow = true) },
             ) { actions.openShelf(shelf) }
         }
-        val items = shelf.items.take(18)
+        val items = remember(shelf) { shelf.items.take(18) }
         val first = remember { FocusRequester() }
         CompositionLocalProvider(LocalBringIntoViewSpec provides RowScroll) {
             LazyRow(
@@ -518,7 +563,7 @@ private fun Shelf(
                 modifier = Modifier
                     .focusRequester(nav.cards(row))
                     .focusRestorer { first }
-                    .onPreviewKeyEvent { handle(it, fromSeeAll = false) },
+                    .onPreviewKeyEvent { handle(it, fromArrow = false) },
             ) {
                 itemsIndexed(items, key = { _, it -> it.id }) { i, item ->
                     val mod = if (i == 0) Modifier.focusRequester(first) else Modifier
@@ -535,23 +580,23 @@ private fun Shelf(
     }
 }
 
+/** The arrow right after a row's name: opens the whole list. */
 @Composable
-private fun SeeAll(
-    reachable: Boolean,
-    modifier: Modifier = Modifier,
-    onFocus: (Boolean) -> Unit = {},
-    onClick: () -> Unit,
-) {
+private fun RowArrow(reachable: () -> Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
-    val pill = RoundedCornerShape(PbRadius.pill)
-    BasicText(
-        "See all",
-        style = PbType.meta.copy(fontWeight = FontWeight.W600, color = if (focused) PbColors.text else PbColors.textMuted),
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = modifier
-            .focusProperties { canFocus = reachable || focused }
-            .pbClick({ focused = it; onFocus(it) }, onClick)
-            .background(if (focused) PbColors.focusSoft else Color.Transparent, pill)
-            .border(if (focused) 2.dp else 0.dp, if (focused) PbColors.focus else Color.Transparent, pill)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    )
+            .focusProperties { canFocus = focused || reachable() }
+            .pbClick({ focused = it }, onClick)
+            .size(34.dp)
+            .background(if (focused) PbColors.focusSoft else Color.Transparent, CircleShape)
+            .border(2.dp, if (focused) PbColors.focus else Color.Transparent, CircleShape),
+    ) {
+        Icon(
+            Icons.AutoMirrored.Rounded.KeyboardArrowRight, "See all",
+            tint = if (focused) PbColors.text else PbColors.textMuted,
+            modifier = Modifier.size(28.dp),
+        )
+    }
 }

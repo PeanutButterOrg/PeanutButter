@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +66,7 @@ import app.peanutbutter.tv.ui.compose.PbImage
 import app.peanutbutter.tv.ui.compose.PbRadius
 import app.peanutbutter.tv.ui.compose.PbSize
 import app.peanutbutter.tv.ui.compose.PbSpace
+import app.peanutbutter.tv.ui.compose.PbSpinner
 import app.peanutbutter.tv.ui.compose.PbType
 import app.peanutbutter.tv.ui.compose.PosterCard
 import app.peanutbutter.tv.ui.compose.RowScroll
@@ -175,7 +177,7 @@ fun PersonScreen(state: PersonState, onBack: () -> Unit, onOpen: (PersonCredit) 
         }
         // Only over the hero: further down it would sit on the row headings
         // (the remote's Back still leaves).
-        val atTop = list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset < 40
+        val atTop by remember { derivedStateOf { list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset < 40 } }
         androidx.compose.animation.AnimatedVisibility(
             visible = atTop,
             enter = androidx.compose.animation.fadeIn(),
@@ -197,7 +199,7 @@ fun PersonScreen(state: PersonState, onBack: () -> Unit, onOpen: (PersonCredit) 
         }
         if (state.opening) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)), contentAlignment = Alignment.Center) {
-                BasicText("Opening…", style = PbType.h2)
+                PbSpinner()
             }
         }
     }
@@ -224,7 +226,7 @@ private fun Hero(state: PersonState, art: PersonCredit?) {
     // titles must fit below it, and without art a tall hero is a black gap.
     Box(Modifier.fillMaxWidth()) {
         art?.backdropUrl?.let { url ->
-            PbImage(url, Modifier.matchParentSize(), 1200.dp, 420.dp, alignment = Alignment.TopCenter)
+            PbImage(url, Modifier.matchParentSize(), LocalConfiguration.current.screenWidthDp.dp, 330.dp, alignment = Alignment.TopCenter)
         }
         Box(
             Modifier.matchParentSize().background(
@@ -292,11 +294,15 @@ private fun Hero(state: PersonState, art: PersonCredit?) {
                 when {
                     p == null && state.error == null -> {
                         Spacer(Modifier.height(12.dp))
-                        BasicText("Loading…", style = PbType.body.copy(color = PbColors.textFaint))
+                        PbSpinner(size = 30.dp)
                     }
                     p != null && p.checkingCredits > 0 && !state.quiet -> {
                         Spacer(Modifier.height(10.dp))
-                        BasicText("Checking more titles…", style = PbType.meta.copy(color = PbColors.textFaint))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PbSpinner(size = 16.dp)
+                            Spacer(Modifier.width(8.dp))
+                            BasicText("Checking more titles…", style = PbType.meta.copy(color = PbColors.textFaint))
+                        }
                     }
                 }
             }

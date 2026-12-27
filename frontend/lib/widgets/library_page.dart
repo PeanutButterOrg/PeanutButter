@@ -21,9 +21,11 @@ class LibraryPage extends StatefulWidget {
   });
 
   final String title;
+
   /// Newest first, as the server returns them.
   final List<TitleItem> items;
   final String emptyMessage;
+
   /// My List: titles you've started, as wide cards above the grid.
   final bool keepWatching;
 
@@ -40,9 +42,8 @@ class _LibraryPageState extends State<LibraryPage> {
     final all = widget.items;
     final movies = all.where((t) => t.kind == 'MOVIE').length;
     final series = all.length - movies;
-    var shown = _kind == null
-        ? all
-        : all.where((t) => _kind == 'MOVIE' ? t.kind == 'MOVIE' : t.kind != 'MOVIE').toList();
+    var shown =
+        _kind == null ? all : all.where((t) => _kind == 'MOVIE' ? t.kind == 'MOVIE' : t.kind != 'MOVIE').toList();
     if (_az) {
       shown = [...shown]..sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
     }
@@ -59,19 +60,33 @@ class _LibraryPageState extends State<LibraryPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          IconButton(
-            tooltip: 'Back',
-            onPressed: () => context.canPop() ? context.pop() : context.go('/'),
-            icon: const Icon(Icons.arrow_back_rounded, color: PbColors.text),
+          Row(
+            children: [
+              IconButton(
+                tooltip: 'Back',
+                onPressed: () => context.canPop() ? context.pop() : context.go('/'),
+                icon: const Icon(Icons.arrow_back_rounded, color: PbColors.text),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  widget.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: PbType.hero.copyWith(fontSize: 48, color: PbColors.text, height: 1.05),
+                ),
+              ),
+            ],
           ),
           Padding(
-            padding: const EdgeInsets.only(left: 8, top: 12),
+            padding: const EdgeInsets.only(left: 8, top: 4),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(widget.title, style: PbType.hero.copyWith(fontSize: 56, color: PbColors.text, height: 1)),
-                const SizedBox(height: 8),
-                Text(counts, style: PbType.meta.copyWith(fontSize: 15, color: PbColors.textMuted)),
+                Padding(
+                  padding: const EdgeInsets.only(left: 48),
+                  child: Text(counts, style: PbType.meta.copyWith(fontSize: 15, color: PbColors.textMuted)),
+                ),
                 const SizedBox(height: 18),
                 Row(
                   children: [
@@ -126,15 +141,17 @@ class _LibraryPageState extends State<LibraryPage> {
     }
 
     const wideW = PbSize.wideCardWidthDesktop;
-    return PosterGrid(
+    // The header stays put; only the titles scroll under it.
+    final grid = PosterGrid(
+      // Another tab or order starts at the top of its list.
+      key: ValueKey((_kind, _az)),
       items: shown,
       sidePadding: PbSpace.gutterDesktop,
       headerSlivers: [
-        SliverToBoxAdapter(child: header),
         if (started.isNotEmpty)
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(PbSpace.gutterDesktop, 28, PbSpace.gutterDesktop, 8),
+              padding: const EdgeInsets.fromLTRB(PbSpace.gutterDesktop, 16, PbSpace.gutterDesktop, 8),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -156,6 +173,10 @@ class _LibraryPageState extends State<LibraryPage> {
           ),
         const SliverToBoxAdapter(child: SizedBox(height: 16)),
       ],
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [header, Expanded(child: grid)],
     );
   }
 }

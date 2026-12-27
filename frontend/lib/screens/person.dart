@@ -343,10 +343,17 @@ class _Hero extends StatelessWidget {
                         ],
                         if (loading) ...[
                           const SizedBox(height: 12),
-                          Text('Loading…', style: PbType.body.copyWith(color: PbColors.textFaint)),
+                          const SizedBox.square(dimension: 30, child: CircularProgressIndicator(strokeWidth: 3)),
                         ] else if (checking) ...[
                           const SizedBox(height: 10),
-                          Text('Checking more titles…', style: PbType.meta.copyWith(color: PbColors.textFaint)),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const SizedBox.square(dimension: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                              const SizedBox(width: 8),
+                              Text('Checking more titles…', style: PbType.meta.copyWith(color: PbColors.textFaint)),
+                            ],
+                          ),
                         ],
                       ],
                     ),

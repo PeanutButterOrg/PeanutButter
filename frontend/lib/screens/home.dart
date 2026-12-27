@@ -875,26 +875,13 @@ class _HomeRowState extends State<_HomeRow> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Padding(
-                padding: EdgeInsets.only(left: gutter, right: gutter - 12),
-                // The row's name, "See all" at the right end (as on TV).
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Expanded(
-                      child: Text(spec.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: (tv ? PbTypeTv.h2 : PbType.h2)
-                              .copyWith(color: PbColors.text)),
-                    ),
-                    const SizedBox(width: 6),
-                    _SeeAllButton(
-                      focusNode: _seeAll,
-                      onReveal: _revealRow,
-                      onPressed: () => _openCatalog(context,
-                          kind: spec.kind, sort: spec.sort),
-                    ),
-                  ],
+                padding: EdgeInsets.symmetric(horizontal: gutter),
+                // The row's name with an arrow right after it: opens the list.
+                child: _RowTitle(
+                  title: spec.title,
+                  focusNode: _seeAll,
+                  onPressed: () => _openCatalog(context,
+                      kind: spec.kind, sort: spec.sort),
                 ),
               ),
               SizedBox(
@@ -955,57 +942,69 @@ class _HomeRowState extends State<_HomeRow> {
   }
 }
 
-class _SeeAllButton extends StatefulWidget {
-  const _SeeAllButton({required this.onPressed, this.focusNode, this.onReveal});
+/// A row's name and the arrow after it, as on Netflix: with a mouse the whole
+/// name is the button; the remote and the keyboard land on the arrow.
+class _RowTitle extends StatefulWidget {
+  const _RowTitle(
+      {required this.title, required this.focusNode, required this.onPressed});
 
+  final String title;
+  final FocusNode focusNode;
   final VoidCallback onPressed;
-  final FocusNode? focusNode;
-  final VoidCallback? onReveal;
 
   @override
-  State<_SeeAllButton> createState() => _SeeAllButtonState();
+  State<_RowTitle> createState() => _RowTitleState();
 }
 
-class _SeeAllButtonState extends State<_SeeAllButton> {
-  late final FocusNode _node;
-  late final bool _ownsNode;
-
-  @override
-  void initState() {
-    super.initState();
-    _ownsNode = widget.focusNode == null;
-    _node = widget.focusNode ?? FocusNode(debugLabel: 'see-all');
-    _node.addListener(_onFocus);
-  }
-
-  @override
-  void dispose() {
-    _node.removeListener(_onFocus);
-    if (_ownsNode) _node.dispose();
-    super.dispose();
-  }
-
-  void _onFocus() {
-    // Vertical scroll to the row is handled by _tvFocusSeeAll / _tvFocusRailPosters
-    // in the focus policy — don't issue a second scroll here.
-  }
+class _RowTitleState extends State<_RowTitle> {
+  var _hover = false;
 
   @override
   Widget build(BuildContext context) {
-    return TvFocus(
-      child: TextButton(
-        focusNode: _node,
-        onPressed: widget.onPressed,
-        style: TextButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          minimumSize: const Size(56, 36),
-          foregroundColor: PbColors.textMuted,
-          textStyle: (isAndroidTv ? PbTypeTv.meta : PbType.meta)
-              .copyWith(fontWeight: FontWeight.w600),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    final tv = isAndroidTv;
+    return Row(
+      children: [
+        Flexible(
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            onEnter: (_) => setState(() => _hover = true),
+            onExit: (_) => setState(() => _hover = false),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onPressed,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(widget.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: (tv ? PbTypeTv.h2 : PbType.h2)
+                            .copyWith(color: PbColors.text)),
+                  ),
+                  const SizedBox(width: 2),
+                  TvFocus(
+                    child: IconButton(
+                      tooltip: 'See all',
+                      focusNode: widget.focusNode,
+                      onPressed: widget.onPressed,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints.tightFor(width: 36, height: 36),
+                      style: IconButton.styleFrom(
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      icon: Icon(Icons.chevron_right_rounded,
+                          size: 28,
+                          color: _hover ? PbColors.text : PbColors.textMuted),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
-        child: const Text('See all'),
-      ),
+      ],
     );
   }
 }

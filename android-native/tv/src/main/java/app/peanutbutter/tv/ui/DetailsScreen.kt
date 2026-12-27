@@ -85,6 +85,8 @@ import app.peanutbutter.tv.ui.compose.PbImage
 import app.peanutbutter.tv.ui.compose.PbRadius
 import app.peanutbutter.tv.ui.compose.PbSize
 import app.peanutbutter.tv.ui.compose.PbSpace
+import app.peanutbutter.tv.ui.compose.PbSpinner
+import androidx.compose.ui.graphics.graphicsLayer
 import app.peanutbutter.tv.ui.compose.PbType
 import app.peanutbutter.tv.ui.compose.PosterCard
 import app.peanutbutter.tv.ui.compose.RowScroll
@@ -101,6 +103,8 @@ class DetailsState {
     /** null: this server can't follow series (the button is hidden). */
     var following by mutableStateOf<Boolean?>(null)
     var similar by mutableStateOf<List<TitleItem>>(emptyList())
+    /** A page of More like this is on its way. */
+    var similarLoading by mutableStateOf(false)
     /** Bumped to put focus back on Play (after loading, or a cancelled search). */
     var focusPlay by mutableStateOf(0)
     /** Season picked in the Seasons row (null: the one with the episode in progress). */
@@ -232,7 +236,18 @@ private fun androidx.compose.foundation.lazy.LazyListScope.sections(
     }
     if (state.similar.isNotEmpty()) {
         val at = index++
-        item(key = "similar") { SimilarRow(state.similar, actions) { if (it) reveal(at) } }
+        item(key = "similar") { SimilarRow(state.similar, state.similarLoading, actions) { if (it) reveal(at) } }
+    } else if (state.similarLoading) {
+        // The row's own height, so the page doesn't grow when it arrives.
+        item(key = "similar") {
+            Column(Modifier.padding(top = 24.dp)) {
+                Heading("More like this", Modifier.padding(horizontal = gutter))
+                Box(
+                    Modifier.fillMaxWidth().height(PbSize.posterWidthTv * 1.5f + 32.dp),
+                    contentAlignment = Alignment.Center,
+                ) { PbSpinner() }
+            }
+        }
     }
     item(key = "end") { Spacer(Modifier.height(64.dp)) }
 }
@@ -291,7 +306,7 @@ private fun Hero(t: TitleItem, state: DetailsState, actions: DetailsActions, pla
     val target = if (series) t.seriesPlayTarget() else null
     val resume = if (series) t.canResume && target != null && t.episodeId == target.second.id else t.canResume
     Box(Modifier.fillMaxWidth().height(height)) {
-        PbImage(t.backdropUrl ?: t.posterUrl, Modifier.fillMaxSize(), 960.dp, height, alignment = Alignment.TopCenter)
+        PbImage(t.backdropUrl ?: t.posterUrl, Modifier.fillMaxSize(), LocalConfiguration.current.screenWidthDp.dp, height, alignment = Alignment.TopCenter)
         Box(
             Modifier.fillMaxSize().background(
                 Brush.horizontalGradient(
@@ -399,6 +414,8 @@ private fun <T> Shelf(
     onFocus: (Boolean) -> Unit,
     /** Called as the last few cards come into view (to load more). */
     onNearEnd: (() -> Unit)? = null,
+    /** More cards are on their way: a spinner after the last one. */
+    loadingMore: Boolean = false,
     content: @Composable (T) -> Unit,
 ) {
     Column(Modifier.padding(top = 12.dp).onFocusChanged { onFocus(it.hasFocus) }) {
@@ -413,6 +430,13 @@ private fun <T> Shelf(
                 itemsIndexed(items) { i, it ->
                     if (onNearEnd != null && i >= items.size - 6) LaunchedEffect(items.size) { onNearEnd() }
                     Box(if (i == 0) Modifier.focusRequester(first) else Modifier) { content(it) }
+                }
+                if (loadingMore) {
+                    item(key = "more") {
+                        Box(Modifier.width(96.dp).height(PbSize.posterWidthTv * 1.5f), contentAlignment = Alignment.Center) {
+                            PbSpinner(size = 32.dp)
+                        }
+                    }
                 }
             }
         }
@@ -480,9 +504,9 @@ private fun TrailerRow(trailers: List<Trailer>, actions: DetailsActions, onFocus
 }
 
 @Composable
-private fun SimilarRow(items: List<TitleItem>, actions: DetailsActions, onFocus: (Boolean) -> Unit) {
+private fun SimilarRow(items: List<TitleItem>, loadingMore: Boolean, actions: DetailsActions, onFocus: (Boolean) -> Unit) {
     Box(Modifier.padding(top = 12.dp)) {
-        Shelf("More like this", items, 14.dp, onFocus, onNearEnd = actions::loadMoreSimilar) { item ->
+        Shelf("More like this", items, 14.dp, onFocus, onNearEnd = actions::loadMoreSimilar, loadingMore = loadingMore) { item ->
             PosterCard(item, PbSize.posterWidthTv, { actions.openTitle(item) })
         }
     }
@@ -624,13 +648,14 @@ private fun EpisodeTile(e: Episode, number: Int, onFocus: (Boolean) -> Unit, onP
     var focused by remember { mutableStateOf(false) }
     val started = e.started()
     val shape = RoundedCornerShape(PbRadius.card)
-    val scale by animateFloatAsState(if (focused) 1.01f else 1f, tween(140), label = "ep")
+    val scale = animateFloatAsState(if (focused) 1.01f else 1f, tween(140), label = "ep")
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .padding(bottom = 6.dp)
             .fillMaxWidth()
-            .pbDrawScale(scale)
+            .graphicsLayer()
+            .pbDrawScale { scale.value }
             .pbClick({ focused = it; onFocus(it) }, onPlay)
             .background(if (focused) PbColors.surfaceRaised else Color.Transparent, shape)
             .border(PbSize.focusRing, if (focused) PbColors.focus else Color.Transparent, shape)
