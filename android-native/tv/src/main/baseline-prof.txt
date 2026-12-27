@@ -1,0 +1,6 @@
+# Compiled ahead of time on the TV instead of running interpreted at first:
+# the app's own screens (Compose brings its own profile).
+HSPLapp/peanutbutter/tv/ui/**->**(**)**
+HSPLapp/peanutbutter/core/**->**(**)**
+Lapp/peanutbutter/tv/ui/**;
+Lapp/peanutbutter/core/**;

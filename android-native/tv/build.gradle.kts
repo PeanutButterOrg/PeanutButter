@@ -22,9 +22,9 @@ if (releaseKeystore.isEmpty()) {
     )
 }
 
-// Opt-in R8 shrinking: ./gradlew :tv:assembleRelease -Ppb.minify=true
-// Off by default until a minified build has been smoke-tested on a TV.
-val minifyRelease = (project.findProperty("pb.minify") as String?)?.toBoolean() ?: false
+// R8 shrinks and optimizes release builds: a much smaller, faster app on TV
+// boxes. To rule it out while chasing a problem: -Ppb.minify=false
+val minifyRelease = (project.findProperty("pb.minify") as String?)?.toBoolean() ?: true
 
 android {
     namespace = "app.peanutbutter.tv"
