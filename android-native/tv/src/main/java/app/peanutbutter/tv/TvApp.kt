@@ -10,7 +10,6 @@ import com.bumptech.glide.Glide
 import com.bumptech.glide.GlideBuilder
 import com.bumptech.glide.load.engine.cache.InternalCacheDiskCacheFactory
 import com.bumptech.glide.load.engine.cache.LruResourceCache
-import com.bumptech.glide.load.engine.cache.MemorySizeCalculator
 import app.peanutbutter.core.ApiClient
 import app.peanutbutter.core.AppExitCleanup
 import app.peanutbutter.core.AppLog
@@ -127,17 +126,21 @@ class TvApp : Application() {
         startActivity(intent)
     }
 
-    /** Shrink Glide memory for low-end TV boxes (2–3GB devices). */
+    /**
+     * Picture memory: enough for a few screens of posters plus the hero art
+     * (about 4 MB each). Glide's own figure (two screens) left room for a
+     * couple of heroes, so posters were thrown out and decoded again on
+     * every scroll. Glide still trims it when the system runs low.
+     */
     private fun configureGlide() {
-        val calc = MemorySizeCalculator.Builder(this).build()
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val lowRam = am.isLowRamDevice || am.memoryClass <= 192
+        val lowRam = am.isLowRamDevice || am.memoryClass <= 128
         val memBytes = if (lowRam) {
-            (calc.memoryCacheSize * 0.45f).toLong().coerceAtLeast(8L * 1024 * 1024)
+            24L * 1024 * 1024
         } else {
-            (calc.memoryCacheSize * 0.7f).toLong()
+            (am.memoryClass / 4L).coerceIn(40L, 72L) * 1024 * 1024
         }
-        val diskBytes = if (lowRam) 48L * 1024 * 1024 else 120L * 1024 * 1024
+        val diskBytes = if (lowRam) 64L * 1024 * 1024 else 160L * 1024 * 1024
         try {
             Glide.init(
                 this,

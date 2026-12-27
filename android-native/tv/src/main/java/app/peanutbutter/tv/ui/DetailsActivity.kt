@@ -114,10 +114,12 @@ class DetailsActivity : FragmentActivity(), DetailsActions {
         val t = item ?: return
         if (similarLoading || !similarHasMore) return
         similarLoading = true
+        ui.similarLoading = true
         val page = similarPage + 1
         lifecycleScope.launch {
             val (items, more) = application.asTv().api.similarPage(t.id, page)
             similarLoading = false
+            ui.similarLoading = false
             if (isFinishing || item?.id != t.id) return@launch
             similarPage = page
             similarHasMore = more

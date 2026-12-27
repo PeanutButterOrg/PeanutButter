@@ -1623,7 +1623,7 @@ class _MoreLikeThis extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final row = ref.watch(similarRowProvider(titleId));
     final items = row.items;
-    if (items.isEmpty) return const SizedBox.shrink();
+    if (items.isEmpty && !row.loading) return const SizedBox.shrink();
     final tv = isAndroidTv;
     final width = tv ? TvPosterDim.width : PbSize.posterWidthDesktop;
     return Padding(
@@ -1637,25 +1637,33 @@ class _MoreLikeThis extends ConsumerWidget {
           ),
           SizedBox(
             height: width * 1.5 + 24,
-            child: ListView.builder(
-              scrollDirection: Axis.horizontal,
-              clipBehavior: Clip.none,
-              padding: EdgeInsets.symmetric(horizontal: _gutter, vertical: 12),
-              itemExtent: width + 14,
-              itemCount: items.length,
-              itemBuilder: (context, i) {
-                // Near the end: fetch the next page, until the list ends.
-                if (row.hasMore && !row.loading && i >= items.length - 6) {
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (context.mounted) ref.read(similarRowProvider(titleId).notifier).loadMore();
-                  });
-                }
-                return Padding(
-                  padding: const EdgeInsets.only(right: 14),
-                  child: PosterCard(item: items[i]),
-                );
-              },
-            ),
+            child: items.isEmpty
+                ? const Center(child: CircularProgressIndicator())
+                : ListView.builder(
+                    scrollDirection: Axis.horizontal,
+                    clipBehavior: Clip.none,
+                    padding: EdgeInsets.symmetric(horizontal: _gutter, vertical: 12),
+                    itemExtent: width + 14,
+                    // While the next page loads, a spinner follows the last card.
+                    itemCount: items.length + (row.loading ? 1 : 0),
+                    itemBuilder: (context, i) {
+                      if (i == items.length) {
+                        return const Center(
+                          child: SizedBox.square(dimension: 32, child: CircularProgressIndicator(strokeWidth: 3)),
+                        );
+                      }
+                      // Near the end: fetch the next page, until the list ends.
+                      if (row.hasMore && !row.loading && i >= items.length - 6) {
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (context.mounted) ref.read(similarRowProvider(titleId).notifier).loadMore();
+                        });
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.only(right: 14),
+                        child: PosterCard(item: items[i]),
+                      );
+                    },
+                  ),
           ),
         ],
       ),

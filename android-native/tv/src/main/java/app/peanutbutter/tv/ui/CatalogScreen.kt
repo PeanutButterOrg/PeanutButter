@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -137,14 +138,12 @@ fun CatalogScreen(state: CatalogState, actions: CatalogActions) {
     BackHandler(enabled = state.menu == null) {
         if (inHeader) actions.back()
         else scope.launch {
-            grid.scrollToItem(0)
+            // The page stays where it is: Down carries on from the card you left.
             firstFilter?.let { runCatching { filterFocus[it]?.requestFocus() } }
         }
     }
 
     LaunchedEffect(state.reset) { if (state.reset > 0) grid.scrollToItem(0) }
-    // Back up in the header: show the top of the page again (it sits under it).
-    LaunchedEffect(inHeader) { if (inHeader) grid.animateScrollToItem(0) }
     // Start on the first filter box once the page is in (not on Back).
     var focusedOnce by remember { mutableStateOf(false) }
     LaunchedEffect(state.loading, firstFilter) {
@@ -235,13 +234,15 @@ fun CatalogScreen(state: CatalogState, actions: CatalogActions) {
                     } }
                 }
             }
-            val shade = if (grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0) 1f else 0f
+            val shade by remember {
+                derivedStateOf { if (grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0) 1f else 0f }
+            }
             Box(
                 Modifier
                     .fillMaxWidth()
                     .onSizeChanged { headerHeight = with(density) { it.height.toDp() } }
                     .focusProperties { if (gridShown) down = gridFocus }
-                    .pbHeaderShade(shade),
+                    .pbHeaderShade { shade },
             ) {
                 Header(state, actions, filterFocus) { inHeader = it }
             }

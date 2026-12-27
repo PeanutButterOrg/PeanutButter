@@ -1,7 +1,6 @@
 package app.peanutbutter.tv.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -52,7 +51,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -72,6 +73,7 @@ import androidx.tv.material3.Icon
 import app.peanutbutter.core.TitleItem
 import app.peanutbutter.tv.ui.compose.PbTab
 import app.peanutbutter.tv.ui.compose.PbColors
+import app.peanutbutter.tv.ui.compose.PbLoadingLine
 import app.peanutbutter.tv.ui.compose.PbRadius
 import app.peanutbutter.tv.ui.compose.PbSize
 import app.peanutbutter.tv.ui.compose.PbSpace
@@ -110,24 +112,28 @@ private val gutter = PbSpace.gutterTv
 private val gap = 14.dp
 
 /** The desktop's search: the pill field and Movies / Series up top, then results. */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun SearchScreen(state: SearchState, actions: SearchActions) {
     val field = remember { FocusRequester() }
     val grid = rememberLazyGridState()
-    val scope = rememberCoroutineScope()
     var inHeader by remember { mutableStateOf(true) }
 
     BackHandler {
         if (inHeader) actions.back()
-        else scope.launch {
-            grid.scrollToItem(0)
-            runCatching { field.requestFocus() }
-        }
+        else runCatching { field.requestFocus() }
     }
     LaunchedEffect(Unit) { runCatching { field.requestFocus() } }
+    // New results, or the other kind's, start at their top.
+    LaunchedEffect(state.searched, state.kind) { grid.scrollToItem(0) }
 
     Column(Modifier.fillMaxSize().background(PbColors.ground)) {
-        SearchBar(state, actions, field) { inHeader = it }
+        // Down from the bar goes back to the card you left.
+        val results = remember { FocusRequester() }
+        val hasResults = state.results.isNotEmpty() && state.query.trim().length >= 2
+        SearchBar(state, actions, field, if (hasResults) results else FocusRequester.Default) { inHeader = it }
+        // Results on screen while a new search runs: a slim bar says so.
+        Box(Modifier.fillMaxWidth().height(3.dp)) { if (state.loading && hasResults) PbLoadingLine() }
         val q = state.searched
         when {
             state.query.trim().length < 2 -> SearchStart(state, actions)
@@ -135,18 +141,19 @@ fun SearchScreen(state: SearchState, actions: SearchActions) {
             state.results.isEmpty() && !state.loading && q.isNotEmpty() ->
                 Message(Icons.Rounded.SearchOff, "No matches", "Nothing matches that name. Try another title.")
             state.results.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Spinner() }
-            else -> Results(state, actions, grid)
+            else -> Results(state, actions, grid, Modifier.focusRequester(results).focusRestorer())
         }
     }
 }
 
 @Composable
-private fun SearchBar(state: SearchState, actions: SearchActions, field: FocusRequester, onFocus: (Boolean) -> Unit) {
+private fun SearchBar(state: SearchState, actions: SearchActions, field: FocusRequester, down: FocusRequester, onFocus: (Boolean) -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .onFocusChanged { onFocus(it.hasFocus) }
+            .focusProperties { this.down = down }
             .padding(start = gutter - 12.dp, end = gutter, top = 20.dp, bottom = 6.dp),
     ) {
         RoundIcon(Icons.AutoMirrored.Rounded.ArrowBack) { actions.back() }
@@ -318,7 +325,12 @@ private fun Message(icon: ImageVector, title: String, message: String) {
 /** "Results for “q”", the counts, the top result featured, then Titles. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-private fun Results(state: SearchState, actions: SearchActions, grid: androidx.compose.foundation.lazy.grid.LazyGridState) {
+private fun Results(
+    state: SearchState,
+    actions: SearchActions,
+    grid: androidx.compose.foundation.lazy.grid.LazyGridState,
+    modifier: Modifier,
+) {
     val results = state.results
     val top = results.first()
     val rest = results.drop(1)
@@ -341,7 +353,7 @@ private fun Results(state: SearchState, actions: SearchActions, grid: androidx.c
             contentPadding = PaddingValues(start = gutter, end = gutter, top = 12.dp, bottom = 32.dp),
             horizontalArrangement = Arrangement.spacedBy(gap),
             verticalArrangement = Arrangement.spacedBy(gap + 4.dp),
-            modifier = Modifier.fillMaxSize(),
+            modifier = modifier.fillMaxSize(),
         ) {
             item(key = "head", span = { GridItemSpan(maxLineSpan) }) {
                 // The Top result's buttons sit low in its card: when they take

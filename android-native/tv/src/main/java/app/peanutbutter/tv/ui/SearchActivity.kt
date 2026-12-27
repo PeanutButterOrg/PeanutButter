@@ -68,6 +68,9 @@ class SearchActivity : FragmentActivity(), SearchActions {
     override fun setKind(kind: String) {
         if (ui.kind == kind) return
         ui.kind = kind
+        // The other kind's titles go at once; the spinner (or a result kept
+        // from earlier) takes their place.
+        ui.results.clear()
         runSearch(ui.query, now = true)
     }
 
@@ -103,17 +106,23 @@ class SearchActivity : FragmentActivity(), SearchActions {
             return
         }
         val kind = ui.kind
+        ui.error = null
+        done[kind to trimmed.lowercase()]?.let { kept ->
+            show(trimmed, kept)
+            ui.loading = false
+            return
+        }
+        // Loading from the first key press, not after the pause.
+        ui.loading = true
         searchJob = lifecycleScope.launch {
             if (!now) delay(PAUSE_MS)
             if (token != searchToken) return@launch
-            ui.loading = true
-            ui.error = null
             try {
                 val items = application.asTv().api.search(trimmed, kind)
                 if (token != searchToken) return@launch
-                ui.results.clear()
-                ui.results.addAll(byRating(items))
-                ui.searched = trimmed
+                val sorted = byRating(items)
+                if (sorted.isNotEmpty()) done[kind to trimmed.lowercase()] = sorted
+                show(trimmed, sorted)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -125,6 +134,17 @@ class SearchActivity : FragmentActivity(), SearchActions {
                 if (token == searchToken) ui.loading = false
             }
         }
+    }
+
+    private fun show(query: String, items: List<TitleItem>) {
+        ui.results.clear()
+        ui.results.addAll(items)
+        ui.searched = query
+    }
+
+    /** Results of the last searches, so going back to one (or to the other kind) is instant. */
+    private val done = object : LinkedHashMap<Pair<String, String>, List<TitleItem>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<Pair<String, String>, List<TitleItem>>) = size > 20
     }
 
     /**

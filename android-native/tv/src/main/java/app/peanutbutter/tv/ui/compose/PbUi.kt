@@ -8,8 +8,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,9 +28,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,9 +37,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -52,6 +47,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -85,7 +81,11 @@ import com.bumptech.glide.request.RequestOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** Artwork through the app's Glide setup (RGB_565, sized, disk cached). */
+/**
+ * Artwork through the app's Glide setup (RGB_565, sized, disk cached).
+ * A picture still in Glide's memory is drawn at once, without a blank frame
+ * or another decode, so scrolling back never re-inflates it.
+ */
 @Composable
 fun PbImage(
     url: String?,
@@ -96,79 +96,102 @@ fun PbImage(
     alignment: Alignment = Alignment.Center,
 ) {
     val context = LocalContext.current.applicationContext
-    // Load for the box's measured size, not [widthDp]/[heightDp]: those are
-    // the intended size in dp, but TVs differ in density and boxes stretch.
-    var size by remember { mutableStateOf(IntSize.Zero) }
-    val target = if (size.width > 0 && size.height > 0) size else IntSize.Zero
-    // The Glide request is kept with its picture and cleared once the picture
-    // is no longer drawn: a request that isn't cleared holds its bitmap for
-    // good (these use the app's context, so leaving a screen frees nothing).
-    var shown by remember { mutableStateOf<LoadedImage?>(null) }
-    fun release(old: LoadedImage?) {
-        if (old != null) runCatching { Glide.with(context).clear(old.request) }
-    }
-    // Frees a picture once the frame that stopped drawing it is out. Not
-    // cancellable: a quick next change must not skip it (nothing else holds
-    // it any more); bounded, in case no further frame comes.
-    suspend fun releaseAfterDraw(old: LoadedImage) = withContext(kotlinx.coroutines.NonCancellable) {
-        kotlinx.coroutines.withTimeoutOrNull(500) {
-            withFrameNanos { }
-            withFrameNanos { }
+    val density = LocalDensity.current
+    // Load for the size the caller gives; only a box that turns out clearly
+    // bigger loads again, for its measured size.
+    val asked = with(density) { IntSize(widthDp.roundToPx().coerceAtLeast(1), heightDp.roundToPx().coerceAtLeast(1)) }
+    var target by remember(asked) { mutableStateOf(asked) }
+    val art = remember { Artwork(context) }
+    // In composition, not an effect: a memory hit is there for the first frame.
+    remember(url, target) { art.load(url, target) }
+    Box(
+        modifier.onSizeChanged {
+            if (it.width > target.width * 1.15f || it.height > target.height * 1.15f) {
+                target = IntSize(maxOf(it.width, target.width), maxOf(it.height, target.height))
+            }
+        },
+    ) {
+        art.image?.let {
+            Image(it, null, Modifier.fillMaxSize(), contentScale = contentScale, alignment = alignment)
         }
-        release(old)
     }
-    LaunchedEffect(url, target) {
-        // Another picture (or none): stop drawing the old one, then free it.
-        if (shown?.url != url) {
-            val old = shown
+}
+
+/**
+ * The picture in one [PbImage]: holds its Glide target while drawn, and clears
+ * it after (an uncleared target keeps its bitmap for good).
+ */
+private class Artwork(private val context: android.content.Context) : androidx.compose.runtime.RememberObserver {
+    var image by mutableStateOf<ImageBitmap?>(null)
+        private set
+    private var url: String? = null
+    private var shown: Load? = null
+    private var pending: Load? = null
+
+    fun load(next: String?, size: IntSize) {
+        val manager = Glide.with(context)
+        pending?.let { manager.clear(it) }
+        pending = null
+        if (next != url) {
+            url = next
+            image = null
+            shown?.let { manager.clear(it) }
             shown = null
-            if (old != null) releaseAfterDraw(old)
         }
-        if (url.isNullOrBlank() || target == IntSize.Zero) return@LaunchedEffect
-        // Keep the picture's own shape, just big enough to cover the box; the
-        // crop (and its alignment) happens once, when drawn.
-        val request = Glide.with(context).asBitmap().load(url)
+        if (next.isNullOrBlank()) return
+        val load = Load(size)
+        pending = load
+        manager.asBitmap().load(next)
             .apply(
                 RequestOptions()
                     .format(DecodeFormat.PREFER_RGB_565)
                     .disallowHardwareConfig()
                     .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
-                    .downsample(DownsampleStrategy.CENTER_OUTSIDE)
-                    .override(target.width, target.height),
+                    // The picture's own shape, just big enough to cover the
+                    // box; the crop happens once, when drawn.
+                    .downsample(DownsampleStrategy.CENTER_OUTSIDE),
             )
-            .submit()
-        var adopted = false
-        try {
-            val bitmap = withContext(Dispatchers.IO) { runCatching { request.get() }.getOrNull() }
-                ?: return@LaunchedEffect
+            .into(load)
+    }
+
+    fun clear() {
+        val manager = Glide.with(context)
+        image = null
+        pending?.let { manager.clear(it) }
+        shown?.let { manager.clear(it) }
+        pending = null
+        shown = null
+        url = null
+    }
+
+    override fun onRemembered() = Unit
+    override fun onForgotten() = clear()
+    override fun onAbandoned() = clear()
+
+    private inner class Load(size: IntSize) :
+        com.bumptech.glide.request.target.CustomTarget<android.graphics.Bitmap>(size.width, size.height) {
+        override fun onResourceReady(
+            resource: android.graphics.Bitmap,
+            transition: com.bumptech.glide.request.transition.Transition<in android.graphics.Bitmap>?,
+        ) {
+            // Hands the pixels to the graphics chip off the main thread.
+            resource.prepareToDraw()
             val old = shown
-            shown = LoadedImage(url, request, bitmap.asImageBitmap())
-            adopted = true
-            // The new size's picture is drawn from the next frame: free the old one after it.
-            if (old != null) releaseAfterDraw(old)
-        } finally {
-            if (!adopted) {
-                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
-                    runCatching { Glide.with(context).clear(request) }
-                }
+            shown = this
+            if (pending === this) pending = null
+            image = resource.asImageBitmap()
+            if (old != null && old !== this) Glide.with(context).clear(old)
+        }
+
+        override fun onLoadCleared(placeholder: android.graphics.drawable.Drawable?) {
+            // Glide takes the bitmap back: never draw it again.
+            if (shown === this) {
+                shown = null
+                image = null
             }
         }
     }
-    // Leaving the screen: nothing draws it any more.
-    DisposableEffect(Unit) { onDispose { release(shown) } }
-    Box(modifier.onSizeChanged { if (it.width > 0 && it.height > 0) size = it }) {
-        shown?.let {
-            Image(it.image, null, Modifier.fillMaxSize(), contentScale = contentScale, alignment = alignment)
-        }
-    }
 }
-
-/** A drawn picture and the Glide request that owns its bitmap. */
-private class LoadedImage(
-    val url: String,
-    val request: com.bumptech.glide.request.FutureTarget<android.graphics.Bitmap>,
-    val image: ImageBitmap,
-)
 
 /** Lists whose scrolling the screen drives itself (it pins the focused section). */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -184,30 +207,25 @@ val RowScroll = object : androidx.compose.foundation.gestures.BringIntoViewSpec 
 }
 
 /** Focus state for a remote-driven control: clickable and lit while focused. */
-@Composable
 fun Modifier.pbClick(
     onFocus: (Boolean) -> Unit,
     onClick: () -> Unit,
-): Modifier {
-    val source = remember { MutableInteractionSource() }
-    val focused by source.collectIsFocusedAsState()
-    LaunchedEffect(focused) { onFocus(focused) }
-    return clickable(interactionSource = source, indication = null, onClick = onClick)
-}
+): Modifier = this
+    .onFocusChanged { onFocus(it.isFocused) }
+    .clickable(interactionSource = null, indication = null, onClick = onClick)
 
-/** The desktop's TV focus: white ring and a 1.06 lift. */
+/**
+ * The desktop's TV focus: white ring and a 1.06 lift. The animation is read
+ * only while drawing, inside the card's own layer: nothing is rebuilt or
+ * measured again, and the rest of the row isn't redrawn.
+ */
 @Composable
 fun Modifier.pbFocusRing(focused: Boolean, shape: Shape, scaleTo: Float = PbSize.focusScaleTv): Modifier {
-    val scale by animateFloatAsState(if (focused) scaleTo else 1f, tween(160), label = "focus")
+    val scale = animateFloatAsState(if (focused) scaleTo else 1f, tween(160), label = "focus")
     return this
-        .pbDrawScale(scale)
-        .then(
-            if (focused) {
-                Modifier
-                    .shadow(18.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
-                    .border(PbSize.focusRing, PbColors.focus, shape)
-            } else Modifier,
-        )
+        .graphicsLayer()
+        .pbDrawScale { scale.value }
+        .then(if (focused) Modifier.border(PbSize.focusRing, PbColors.focus, shape) else Modifier)
 }
 
 private val glass = Color.Black.copy(alpha = 0.72f)
@@ -376,31 +394,32 @@ fun Top10Tile(
     val overlap = posterWidth * 0.07f
     val posterHeight = posterWidth * 1.5f
     val measurer = rememberTextMeasurer()
-    val density = LocalDensity.current
     Box(Modifier.width(box + posterWidth - overlap).height(posterHeight + TOP10_NAME_HEIGHT)) {
-        Canvas(Modifier.width(box).height(posterHeight)) {
-            val stroke = 3.dp.toPx()
-            val tuck = 0.2f
-            fun style(sizePx: Float) = TextStyle(
-                fontFamily = PbFonts.display,
-                fontWeight = FontWeight.W700,
-                fontSize = with(density) { sizePx.toSp() },
-                letterSpacing = if (rank >= 10) with(density) { (-sizePx * 0.04f).toSp() } else 0.sp,
-            )
-            // Digits stand 0.70 of the font size tall; most of the poster's height.
-            val byHeight = (size.height - stroke) * 0.86f / 0.70f
-            val probe = measurer.measure(if (rank >= 10) "$rank" else "8", style(byHeight))
-            val visible = probe.size.width * (1 - tuck)
-            val fontPx = if (visible <= size.width) byHeight else byHeight * size.width / visible
-            val layout = measurer.measure("$rank", style(fontPx))
-            val baseline = layout.firstBaseline
-            drawText(
-                layout,
-                color = PbColors.textFaint,
-                topLeft = Offset(size.width + layout.size.width * tuck - layout.size.width, size.height - stroke / 2 - baseline),
-                drawStyle = Stroke(width = stroke),
-            )
-        }
+        // Measured once per size, then only drawn.
+        Spacer(
+            Modifier.width(box).height(posterHeight).graphicsLayer().drawWithCache {
+                val stroke = 3.dp.toPx()
+                val tuck = 0.2f
+                fun style(sizePx: Float) = TextStyle(
+                    fontFamily = PbFonts.display,
+                    fontWeight = FontWeight.W700,
+                    fontSize = sizePx.toSp(),
+                    letterSpacing = if (rank >= 10) (-sizePx * 0.04f).toSp() else 0.sp,
+                )
+                // Digits stand 0.70 of the font size tall; most of the poster's height.
+                val byHeight = (size.height - stroke) * 0.86f / 0.70f
+                val probe = measurer.measure(if (rank >= 10) "$rank" else "8", style(byHeight))
+                val visible = probe.size.width * (1 - tuck)
+                val fontPx = if (visible <= size.width) byHeight else byHeight * size.width / visible
+                val layout = measurer.measure("$rank", style(fontPx))
+                val at = Offset(
+                    size.width + layout.size.width * tuck - layout.size.width,
+                    size.height - stroke / 2 - layout.firstBaseline,
+                )
+                val outline = Stroke(width = stroke)
+                onDrawBehind { drawText(layout, color = PbColors.textFaint, topLeft = at, drawStyle = outline) }
+            },
+        )
         PosterCard(
             item, posterWidth, onClick,
             Modifier.align(Alignment.TopEnd),
@@ -568,19 +587,36 @@ fun PbLogo() {
 
 /** The app's amber loading ring. */
 @Composable
-fun PbSpinner(modifier: Modifier = Modifier) {
+fun PbSpinner(modifier: Modifier = Modifier, size: Dp = 40.dp) {
     val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "spin")
-    val angle by t.animateFloat(
+    val angle = t.animateFloat(
         0f, 360f,
         androidx.compose.animation.core.infiniteRepeatable(tween(900, easing = androidx.compose.animation.core.LinearEasing)),
         label = "a",
     )
-    Canvas(modifier.size(40.dp)) {
+    Canvas(modifier.size(size)) {
         drawArc(
-            PbColors.primary, angle, 270f, false,
+            PbColors.primary, angle.value, 270f, false,
             style = Stroke(3.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round),
         )
     }
+}
+
+/** A slim moving bar: something is loading while the page stays usable. */
+@Composable
+fun PbLoadingLine(modifier: Modifier = Modifier) {
+    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "line")
+    val at = t.animateFloat(
+        0f, 1f,
+        androidx.compose.animation.core.infiniteRepeatable(tween(1100, easing = androidx.compose.animation.core.LinearEasing)),
+        label = "at",
+    )
+    Spacer(
+        modifier.fillMaxWidth().height(3.dp).drawBehind {
+            val w = size.width * 0.3f
+            drawRect(PbColors.primary, Offset((size.width + w) * at.value - w, 0f), androidx.compose.ui.geometry.Size(w, size.height))
+        },
+    )
 }
 
 /**
@@ -594,7 +630,7 @@ fun PbTab(label: String, selected: Boolean, modifier: Modifier = Modifier, onCli
     // Focus wins over selection (a selected tab must still show focus
     // arriving): focused is a longer, thicker white line; selected alone is
     // the shorter amber one.
-    val line by androidx.compose.animation.core.animateDpAsState(
+    val line = androidx.compose.animation.core.animateDpAsState(
         when {
             focused -> 30.dp
             selected -> 22.dp
@@ -602,12 +638,7 @@ fun PbTab(label: String, selected: Boolean, modifier: Modifier = Modifier, onCli
         },
         tween(120), label = "tab",
     )
-    val thickness by androidx.compose.animation.core.animateDpAsState(
-        if (focused) 3.dp else 2.dp, tween(120), label = "tabThick",
-    )
-    val lineColor by androidx.compose.animation.animateColorAsState(
-        if (focused || !selected) PbColors.text else PbColors.primary, tween(120), label = "tabColor",
-    )
+    val lineColor = if (focused || !selected) PbColors.text else PbColors.primary
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
@@ -623,7 +654,22 @@ fun PbTab(label: String, selected: Boolean, modifier: Modifier = Modifier, onCli
             ),
         )
         Spacer(Modifier.height(5.dp))
-        Box(Modifier.width(line).height(thickness).background(lineColor, RoundedCornerShape(2.dp)))
+        // The line is drawn in a space of its own size: a tab lighting up
+        // never moves what's below it.
+        Box(
+            Modifier.width(30.dp).height(3.dp).drawBehind {
+                val w = line.value.toPx()
+                val h = (if (focused) 3.dp else 2.dp).toPx()
+                if (w > 0f) {
+                    drawRoundRect(
+                        lineColor,
+                        topLeft = Offset((size.width - w) / 2, 0f),
+                        size = androidx.compose.ui.geometry.Size(w, h),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(h / 2),
+                    )
+                }
+            },
+        )
     }
 }
 
@@ -632,18 +678,20 @@ fun PbTab(label: String, selected: Boolean, modifier: Modifier = Modifier, onCli
  * (Modifier.scale) also grows the bounds a list scrolls to, so while the
  * focus animation ran each frame re-scrolled the row: the list shook.
  */
-fun Modifier.pbDrawScale(scale: Float): Modifier =
-    if (scale == 1f) this else drawWithContent {
-        withTransform({ scale(scale, scale, center) }) { this@drawWithContent.drawContent() }
-    }
+fun Modifier.pbDrawScale(scale: () -> Float): Modifier = drawWithContent {
+    val by = scale()
+    if (by == 1f) drawContent()
+    else withTransform({ scale(by, by, center) }) { this@drawWithContent.drawContent() }
+}
 
 /**
  * A see-through black bar behind a header that content scrolls under:
  * flat, inside the header's own bounds (no shadow below it). [strength]
  * 0 is clear (at the top of the page), 1 is fully shaded.
  */
-fun Modifier.pbHeaderShade(strength: Float): Modifier = drawBehind {
-    if (strength > 0f) drawRect(Color.Black.copy(alpha = 0.72f * strength))
+fun Modifier.pbHeaderShade(strength: () -> Float): Modifier = drawBehind {
+    val by = strength()
+    if (by > 0f) drawRect(Color.Black.copy(alpha = 0.72f * by))
 }
 
 /**
