@@ -14,6 +14,7 @@ import org.libtorrent4j.SettingsPack
 import org.libtorrent4j.swig.settings_pack
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
+import org.libtorrent4j.TorrentStatus
 import org.libtorrent4j.alerts.AddTorrentAlert
 import org.libtorrent4j.alerts.Alert
 import org.libtorrent4j.alerts.AlertType
@@ -36,10 +37,21 @@ import java.util.concurrent.atomic.AtomicReference
 object LocalTorrentEngine {
     private const val TAG = "LocalTorrent"
     /** Seconds of video kept downloading ahead of the player's read position. */
-    private const val READAHEAD_SECONDS = 90.0
+    internal const val READAHEAD_SECONDS = 90.0
+    /** Pieces given an immediate deadline while little is ready. */
+    private const val RUSH = 17
     private const val MAX_MAGNET_TRACKERS = 20
     private const val START_BYTES = 4L * 1024 * 1024
     private const val RESUME_BACK_BYTES = 8L * 1024 * 1024
+    /**
+     * libtorrent's 32-bit Android build downloads, checks and writes on a
+     * single thread (64-bit has separate disk threads), so it gets fewer
+     * peers and less uploading to look after.
+     */
+    private val singleThreaded = !android.os.Process.is64Bit()
+    private val maxPeers = if (singleThreaded) 80 else 200
+    /** Unlimited uploading filled slow uplinks, which holds downloads back. */
+    private val uploadLimit = (if (singleThreaded) 256 else 512) * 1024
     /** Fallback when the server hasn't sent its live list (serverInfo.streamTrackers). */
     private val publicTrackers = listOf(
         "udp://tracker.opentrackr.org:1337/announce",
@@ -80,6 +92,10 @@ object LocalTorrentEngine {
     @Volatile private var streamLastPiece = -1
     @Volatile private var streamNumPieces = 0
     @Volatile private var readaheadFrom = -1
+    /** Where the download window starts now: the first piece still missing. */
+    @Volatile private var windowAt = -1
+    /** The player's reads and the stats tick both move the window. */
+    private val windowLock = Any()
     /** The playing torrent's metadata, read once when it starts. */
     @Volatile private var streamInfo: TorrentInfo? = null
 
@@ -119,20 +135,20 @@ object LocalTorrentEngine {
                     "router.utorrent.com:6881,dht.transmissionbt.com:6881",
             )
             pack.setEnableLsd(true)
-            pack.connectionsLimit(200)
+            pack.connectionsLimit(maxPeers)
             pack.activeDownloads(8)
             pack.activeSeeds(4)
             pack.activeLimit(12)
             pack.downloadRateLimit(0)
-            pack.uploadRateLimit(0)
+            pack.uploadRateLimit(uploadLimit)
             pack.listenInterfaces("0.0.0.0:0")
             pack.maxPeerlistSize(4_000)
             applyStreamingTuning(pack)
             sm.start()
             sm.applySettings(pack)
-            sm.maxConnections(200)
+            sm.maxConnections(maxPeers)
             sm.downloadRateLimit(0)
-            sm.uploadRateLimit(0)
+            sm.uploadRateLimit(uploadLimit)
             runCatching { sm.startDht() }
             sm.addListener(object : AlertListener {
                 override fun types(): IntArray = intArrayOf(
@@ -178,7 +194,7 @@ object LocalTorrentEngine {
             session = sm
             ready = true
             Log.i(TAG, "libtorrent session started save=$dir")
-            AppLog.i(TAG, "libtorrent session started save=$dir (dht=on lsd=on connections=200)")
+            AppLog.i(TAG, "libtorrent session started save=$dir (dht=on lsd=on connections=$maxPeers 64bit=${!singleThreaded})")
         } catch (t: Throwable) {
             nativeUnavailable = true
             Log.e(TAG, "libtorrent unavailable", t)
@@ -303,6 +319,7 @@ object LocalTorrentEngine {
         streamLastPiece = lastPiece
         streamNumPieces = info.numPieces()
         readaheadFrom = -1
+        windowAt = -1
         noteDuration(fileSize, durationMs)
 
         // Resume/seek: aim the swarm at the playhead — never fill 0→resume.
@@ -354,7 +371,6 @@ object LocalTorrentEngine {
             playPiece,
             headPieces = headKeep,
             tailPieces = tailPieces,
-            fillBeyond = false,
             windowOverride = startPieces(pieceLength.toLong()),
         )
         AppLog.i(
@@ -510,6 +526,7 @@ object LocalTorrentEngine {
             file = videoFile,
             fileSize = fileSize,
             onReadPiece = { piece -> liveHandle(sm)?.let { readaheadAt(it, piece) } },
+            onStuck = { piece, waited -> liveHandle(sm)?.let { rescue(it, piece, waited) } ?: false },
             onSeek = { piece -> liveHandle(sm)?.let { jumpTo(it, piece) } },
         )
         server.start()
@@ -563,14 +580,21 @@ object LocalTorrentEngine {
         val handle = liveHandle(sm) ?: return null
         val idx = fileIndexRef.get() ?: 0
         return try {
-            val st = handle.status()
+            // With the piece map: asking piece by piece blocked libtorrent's
+            // network thread once per buffered piece, every second.
+            val st = handle.status(TorrentHandle.QUERY_PIECES)
             // Read once per stream: torrentFile() copies the whole torrent's
             // metadata over JNI, and stats are polled every second.
             val info = streamInfo ?: handle.torrentFile()
             val fileSize = info?.files()?.fileSize(idx) ?: st.totalWanted().coerceAtLeast(1)
             val progress = fileProgress(handle, idx, fileSize)
             val complete = progress >= 0.99
-            if (streamReadyLatched) logStreamHealth(handle, st)
+            val ahead = if (streamReadyLatched) readyAhead(st) else 0
+            if (streamReadyLatched) {
+                logStreamHealth(handle, st, ahead)
+                // Keep the swarm busy in order while the player isn't reading.
+                if (!complete) slideWindow(handle, st)
+            }
             if (streamReadyLatched || complete) {
                 smoothedBufferPct = 100.0
                 return LocalStreamStats(
@@ -580,7 +604,7 @@ object LocalTorrentEngine {
                     peers = st.numPeers().coerceAtLeast(0),
                     ready = true,
                     torrentComplete = complete,
-                    downloadedTo = if (complete) 1.0 else downloadedToFraction(handle),
+                    downloadedTo = if (complete) 1.0 else downloadedToFraction(ahead),
                 )
             }
             val playheadPct = playheadBufferPct(handle, info, idx)
@@ -599,14 +623,20 @@ object LocalTorrentEngine {
     }
 
     /** How far into the file the data is unbroken from the playhead (0–1), for the seek bar. */
-    private fun downloadedToFraction(handle: TorrentHandle): Double {
+    private fun downloadedToFraction(ahead: Int): Double {
         val from = readaheadFrom
         val first = streamFirstPiece
         val last = streamLastPiece
         if (from < 0 || last < first) return 0.0
-        var p = from
-        while (p <= last && runCatching { handle.havePiece(p) }.getOrDefault(false)) p++
-        return ((p - first).toDouble() / (last - first + 1)).coerceIn(0.0, 1.0)
+        return ((from + ahead - first).toDouble() / (last - first + 1)).coerceIn(0.0, 1.0)
+    }
+
+    /** Pieces downloaded without a gap from the reader on; [st] carries the piece map. */
+    private fun readyAhead(st: TorrentStatus): Int {
+        val from = readaheadFrom
+        if (from < 0 || streamLastPiece < 0) return 0
+        val have = st.pieces()
+        return contiguousFrom(from, minOf(streamLastPiece, have.size() - 1)) { have.getBit(it) }
     }
 
     /**
@@ -676,8 +706,8 @@ object LocalTorrentEngine {
         val handle = liveHandle(session ?: return) ?: return
         val last = streamLastPiece
         if (last < 0) return
-        var p = readaheadFrom.coerceAtLeast(streamFirstPiece)
-        while (p <= last && runCatching { handle.havePiece(p) }.getOrDefault(false)) p++
+        val st = runCatching { handle.status(TorrentHandle.QUERY_PIECES) }.getOrNull() ?: return
+        val p = readaheadFrom.coerceAtLeast(streamFirstPiece) + readyAhead(st)
         if (p <= last) readaheadAt(handle, p, force = true)
     }
 
@@ -757,6 +787,7 @@ object LocalTorrentEngine {
         streamLastPiece = -1
         streamNumPieces = 0
         readaheadFrom = -1
+        windowAt = -1
         if (handle != null && handle.isValid && sm != null) {
             try {
                 if (deleteFiles) {
@@ -804,15 +835,13 @@ object LocalTorrentEngine {
     private var lastStartLogMs = 0L
 
     /** Every 10 s while streaming: speed, peers and how much is ready past the reader. */
-    private fun logStreamHealth(handle: TorrentHandle, st: org.libtorrent4j.TorrentStatus) {
+    private fun logStreamHealth(handle: TorrentHandle, st: TorrentStatus, ahead: Int) {
         val now = System.currentTimeMillis()
         if (now - lastHealthLogMs < 10_000L) return
         lastHealthLogMs = now
         val from = readaheadFrom
         val last = streamLastPiece
         if (from < 0 || last < 0) return
-        var ahead = 0
-        while (from + ahead <= last && runCatching { handle.havePiece(from + ahead) }.getOrDefault(false)) ahead++
         val secs = ahead * streamPieceLength / planBytesPerSec()
         // Pieces being fetched right now: shows whether bandwidth is at the reader.
         val inFlight = runCatching {
@@ -850,12 +879,12 @@ object LocalTorrentEngine {
     /** Bitrate to plan with: the real one when the duration is known, else ~12 Mbps. */
     private fun planBytesPerSec(): Double = bytesPerSec.takeIf { it > 0 } ?: 1_500_000.0
 
-    /** Pieces covering ~[READAHEAD_SECONDS] of video, kept between 32 and 192 MB. */
-    private fun windowPieces(pieceLength: Long): Int {
-        val bytes = (planBytesPerSec() * READAHEAD_SECONDS)
-            .coerceIn(32.0 * 1024 * 1024, 192.0 * 1024 * 1024)
-        return (bytes / pieceLength.coerceAtLeast(1)).toInt().coerceIn(8, 384)
-    }
+    /** Pieces in the full window, once enough is ready ahead of the reader. */
+    private fun windowPieces(pieceLength: Long): Int =
+        windowSize(planBytesPerSec(), pieceLength, readyBytes = Double.MAX_VALUE, rate = 0)
+
+    private fun downloadRate(handle: TorrentHandle): Int =
+        runCatching { handle.status().downloadPayloadRate() }.getOrDefault(0)
 
     /** The player jumped to [piece] (seek / resume): move the window there. */
     private fun jumpTo(handle: TorrentHandle, piece: Int) {
@@ -867,26 +896,55 @@ object LocalTorrentEngine {
         AppLog.i(TAG, "jump to piece ${piece.coerceIn(streamFirstPiece, streamLastPiece)} (window ${windowPieces(streamPieceLength)} of $streamLastPiece)")
     }
 
-    /** The player's reading entered [piece]: slide the window to it. */
+    /** The player's reading entered [piece]: slide the window along. */
     private fun readaheadAt(handle: TorrentHandle, piece: Int, force: Boolean = false) {
         val last = streamLastPiece
         if (last < 0) return
         val from = piece.coerceIn(streamFirstPiece, last)
         if (!force && from == readaheadFrom) return
-        applyWindow(handle, from)
+        readaheadFrom = from
+        val st = runCatching { handle.status(TorrentHandle.QUERY_PIECES) }.getOrNull()
+        if (st == null) applyWindow(handle, from, keepDeadlines = true) else slideWindow(handle, st)
+    }
+
+    /**
+     * Start the window at the first piece missing after the reader, so the film
+     * fills in order. Wanting all the rest of it at once let fast peers fetch
+     * pieces far ahead while the reader's next one sat with a slow peer.
+     */
+    private fun slideWindow(handle: TorrentHandle, st: TorrentStatus) = synchronized(windowLock) {
+        val reader = readaheadFrom
+        if (reader < 0) return
+        val next = reader + readyAhead(st)
+        if (next > streamLastPiece || next == windowAt) return
+        applyWindow(handle, next, reader = reader, keepDeadlines = true, rate = st.downloadPayloadRate())
+    }
+
+    /**
+     * The player is stuck on [piece], which some slow peer holds. libtorrent
+     * asks a second peer only when a peer has nothing else to fetch, so want
+     * just the next few pieces until it arrives.
+     */
+    private fun rescue(handle: TorrentHandle, piece: Int, waitedMs: Long): Boolean {
+        val rate = downloadRate(handle)
+        if (!isStuck(waitedMs, streamPieceLength, rate)) return false
+        AppLog.i(TAG, "piece $piece stuck for ${waitedMs}ms at ${rate / 1024}KB/s: asking more peers")
+        // Stays narrow until the piece is in: then the window slides on, full again.
+        applyWindow(handle, piece, windowOverride = startPieces(streamPieceLength), keepDeadlines = true)
+        return true
     }
 
     /**
      * Reader-driven window, the approach of Stremio's streaming server,
      * TorrServer and the desktop engine: a piece's priority falls with its
      * distance from where the player reads, and libtorrent's normal picker
-     * does the downloading. Only the next two pieces get deadlines, set to
-     * when they'll really be needed, once per window move.
+     * does the downloading. The window is small while little is ready
+     * ([windowSize]).
      *
      * - behind the reader and outside the file: not downloaded
      * - next 2 pieces: top; next 2: 6; first half of the window: 5; rest: 4
-     * - past the window: 1 (fills in when the swarm has spare capacity), or
-     *   not downloaded while starting ([fillBeyond] false)
+     * - past the window: not downloaded yet; the window slides on as pieces
+     *   arrive ([slideWindow])
      * - [headPieces] at the file's start and [tailPieces] at its end (the
      *   container index the player reads before the first frame): 7 and 6
      *
@@ -897,31 +955,41 @@ object LocalTorrentEngine {
         piece: Int,
         headPieces: Int = 0,
         tailPieces: Int = 0,
-        fillBeyond: Boolean = true,
         windowOverride: Int? = null,
-    ) {
+        reader: Int = piece,
+        keepDeadlines: Boolean = false,
+        rate: Int = downloadRate(handle),
+    ) = synchronized(windowLock) {
         val first = streamFirstPiece
         val last = streamLastPiece
         val total = streamNumPieces
         if (last < 0 || total <= last) return
         val from = piece.coerceIn(first, last)
-        readaheadFrom = from
-        val window = windowOverride ?: windowPieces(streamPieceLength)
-        val prios = windowPriorities(total, first, last, from, window, headPieces, tailPieces, fillBeyond)
-        runCatching { handle.clearPieceDeadlines() }
+        readaheadFrom = reader.coerceIn(first, last)
+        windowAt = from
+        val readyBytes = (from - readaheadFrom).coerceAtLeast(0) * streamPieceLength.toDouble()
+        val thin = isThin(readyBytes, planBytesPerSec())
+        val window = windowOverride ?: windowSize(planBytesPerSec(), streamPieceLength, readyBytes, rate)
+        val prios = windowPriorities(total, first, last, from, window, headPieces, tailPieces)
+        // Only a jump clears the deadlines: clearing restarts libtorrent's
+        // clock for late pieces and can cancel requests already on their way.
+        // Pieces that left the window lose theirs with their priority.
+        if (!keepDeadlines) runCatching { handle.clearPieceDeadlines() }
         runCatching { handle.prioritizePieces(prios) }
             .onFailure { AppLog.e(TAG, "window priorities failed", it) }
-        // Deadlines a realistic time ahead (half the time playback needs to
-        // reach the piece, at least 1 s), not ~0: a deadline that's always
-        // due put the piece on the slow time-critical path.
+        // Little ready: up to 17 pieces are due at once, a few ms apart.
+        // Otherwise the next two, in half the time playback needs to reach
+        // them (1 s at least): a deadline that's always due keeps a piece on
+        // libtorrent's slow time-critical path.
+        val rush = thin && headPieces == 0
         val msPerPiece = streamPieceLength * 1000.0 / planBytesPerSec()
         val due = buildList {
             for (i in 0 until headPieces) add(first + i)
-            for (i in 0 until minOf(2, window)) add(from + i)
+            for (i in 0 until minOf(if (rush) RUSH else 2, window)) add(from + i)
         }.filter { it in first..last }.distinct()
         due.forEachIndexed { i, p ->
             if (runCatching { handle.havePiece(p) }.getOrDefault(false)) return@forEachIndexed
-            val ms = ((i + 1) * msPerPiece * 0.5).toInt().coerceIn(1_000, 30_000)
+            val ms = if (rush) i * 80 else ((i + 1) * msPerPiece * 0.5).toInt().coerceIn(1_000, 30_000)
             runCatching { handle.setPieceDeadline(p, ms) }
         }
     }
@@ -973,8 +1041,8 @@ object LocalTorrentEngine {
             // Find and connect to peers fast.
             b(settings_pack.bool_types.announce_to_all_trackers, true)
             b(settings_pack.bool_types.announce_to_all_tiers, true)
-            i(settings_pack.int_types.connection_speed, 200)
-            i(settings_pack.int_types.torrent_connect_boost, 200)
+            i(settings_pack.int_types.connection_speed, maxPeers)
+            i(settings_pack.int_types.torrent_connect_boost, maxPeers)
             b(settings_pack.bool_types.smooth_connects, false)
             i(settings_pack.int_types.min_reconnect_time, 5)
             i(settings_pack.int_types.max_failcount, 3)
@@ -1052,6 +1120,37 @@ internal fun withTrackers(magnet: String, candidates: List<String>, max: Int): S
 }
 
 /**
+ * Whether a piece waited for [waitedMs] is stuck with a slow peer rather than
+ * just slow: twice what it should take at the current rate, 0.75 s at least.
+ */
+internal fun isStuck(waitedMs: Long, pieceLength: Long, bytesPerSec: Int): Boolean =
+    waitedMs >= maxOf(750L, 2_000L * pieceLength / bytesPerSec.coerceAtLeast(64 * 1024))
+
+/** Less than 10 s of video ready ahead of the reader. */
+internal fun isThin(readyBytes: Double, bytesPerSec: Double): Boolean = readyBytes < bytesPerSec * 10
+
+/**
+ * Pieces to download past the first missing one: ~90 s of video, 32-192 MB.
+ * With little ready ([isThin]) only what the swarm brings in about 2 s (4 MB
+ * at least): fast peers then run out of new blocks quickly and also ask for
+ * the ones slow peers sit on, instead of fetching pieces needed later.
+ */
+internal fun windowSize(bytesPerSec: Double, pieceLength: Long, readyBytes: Double, rate: Int): Int {
+    val mb = 1024.0 * 1024
+    val full = (bytesPerSec * LocalTorrentEngine.READAHEAD_SECONDS).coerceIn(32 * mb, 192 * mb)
+    val thin = isThin(readyBytes, bytesPerSec)
+    val bytes = if (thin) (rate * 2.0).coerceIn(4 * mb, full) else full
+    return (bytes / pieceLength.coerceAtLeast(1)).toInt().coerceIn(if (thin) 4 else 8, 384)
+}
+
+/** How many pieces in a row, from [from] to at most [last], are [have]. */
+internal inline fun contiguousFrom(from: Int, last: Int, have: (Int) -> Boolean): Int {
+    var p = from
+    while (p <= last && have(p)) p++
+    return p - from
+}
+
+/**
  * Piece priorities for [applyWindow] (see there): reading at [from], file
  * pieces [first]..[last] of [total], window of [window] pieces.
  */
@@ -1063,13 +1162,12 @@ internal fun windowPriorities(
     window: Int,
     headPieces: Int = 0,
     tailPieces: Int = 0,
-    fillBeyond: Boolean = true,
 ): Array<Priority> {
     val prios = Priority.array(Priority.IGNORE, total)
     for (p in from..last) {
         val d = p - from
         prios[p] = when {
-            d >= window -> if (fillBeyond) Priority.LOW else Priority.IGNORE
+            d >= window -> Priority.IGNORE
             d < 2 -> Priority.TOP_PRIORITY
             d < 4 -> Priority.SIX
             d < window / 2 -> Priority.FIVE
