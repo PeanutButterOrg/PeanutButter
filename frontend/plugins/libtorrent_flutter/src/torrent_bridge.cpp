@@ -907,6 +907,10 @@ struct StreamEngine {
     std::condition_variable piece_cv;
     std::set<int>           pieces_have;
 
+    // download window: piece it starts at, -1 until the player reads
+    std::mutex              window_mu;
+    std::atomic<int>        window_from{-1};
+
     // piece data reads — signaled by alert thread on read_piece_alert
     std::mutex              read_mu;
     std::condition_variable read_cv;
@@ -1220,6 +1224,95 @@ static SessionWrapper* to_sw(lt_session_t h) {
     return reinterpret_cast<SessionWrapper*>(h);
 }
 
+// ── download window ─────────────────────────────────────────────────────────
+// The same reader-driven window as the TV engine (LocalTorrentEngine.kt).
+
+// Pieces to download past the first missing one: ~90 s of video, 32-192 MB.
+// With less than 10 s ready it's only what the swarm brings in about 2 s
+// (4 MB at least): fast peers then run out of new blocks quickly and also ask
+// for the ones slow peers sit on, instead of fetching pieces needed later.
+static int window_piece_count(double bytes_per_sec, int piece_length,
+                              double ready_bytes, double rate) {
+    constexpr double MB = 1024.0 * 1024.0;
+    double bytes = std::clamp(bytes_per_sec * 90.0, 32.0 * MB, 192.0 * MB);
+    bool thin = ready_bytes < bytes_per_sec * 10.0;
+    if (thin) bytes = std::clamp(rate * 2.0, 4.0 * MB, bytes);
+    return std::clamp((int)(bytes / std::max(piece_length, 1)), thin ? 4 : 8, 768);
+}
+
+// Priority (0-7) of every piece when the reader is at `from`: falls with the
+// distance from the reader, 0 behind it, past the window and in other files.
+// The file's last pieces (from `tail` on) hold the container index the player
+// reads while opening, so they stay wanted.
+static std::vector<int> window_priorities(int total, int first, int last,
+                                          int from, int window, int tail) {
+    std::vector<int> prios((size_t)std::max(total, 0), 0);
+    last = std::min(last, total - 1);
+    for (int p = std::max(tail, first); p <= last; ++p) prios[(size_t)p] = 5;
+    for (int p = std::max(from, first); p <= last && p - from < window; ++p) {
+        int d = p - from;
+        prios[(size_t)p] = d < 2 ? 7 : d < 4 ? 6 : d < window / 2 ? 5 : 4;
+    }
+    return prios;
+}
+
+// Whether a piece waited for this long is stuck with a slow peer rather than
+// just slow: twice what it should take at the current rate, 0.75 s at least.
+static bool piece_stuck(int64_t waited_ms, int piece_length, int bytes_per_sec) {
+    int64_t expected = 2000LL * piece_length / std::max(bytes_per_sec, 64 * 1024);
+    return waited_ms >= std::max<int64_t>(750, expected);
+}
+
+// Slide the window to `piece`. Runs whenever the reader enters a new piece, so
+// the swarm always has a full window to work on. Asking only once the reader
+// was already waiting (16 pieces: 4 MB with 256 KB pieces) left peers idle
+// between bursts and playback stalling at the end of each one.
+// `pieces` > 0 narrows the window: libtorrent asks a second peer for a block
+// only when a peer has nothing else to fetch, so that frees a stuck piece.
+static void move_window(StreamEngine* s, int piece, bool force = false, int pieces = 0) {
+    std::lock_guard<std::mutex> wlk(s->window_mu);
+    int reader = std::clamp(piece, s->start_piece, s->end_piece);
+    if (!force && s->window_from.load() == reader) return;
+    s->window_from.store(reader);
+    int from = reader;
+    {
+        std::lock_guard<std::mutex> lk(s->piece_mu);
+        while (from < s->end_piece && s->pieces_have.count(from)) ++from;
+    }
+    try {
+        double ready = (double)(from - reader) * s->piece_length;
+        double rate = s->handle.status(lt::status_flags_t{}).download_payload_rate;
+        int window = pieces > 0 ? pieces
+            : window_piece_count(s->estimated_bitrate_bps, s->piece_length, ready, rate);
+        auto levels = window_priorities(
+            s->ti->num_pieces(), s->start_piece, s->end_piece, from,
+            window, s->tail_start_piece);
+        std::vector<lt::download_priority_t> prios;
+        prios.reserve(levels.size());
+        for (int l : levels) prios.push_back(lt::download_priority_t((std::uint8_t)l));
+        // Only a seek clears the deadlines: clearing restarts libtorrent's
+        // clock for late pieces and can cancel requests already on their way.
+        // Pieces that left the window lose theirs with their priority.
+        if (force && pieces == 0) s->handle.clear_piece_deadlines();
+        s->handle.prioritize_pieces(prios);
+        // Little ready: up to 17 pieces are due at once, a few ms apart.
+        // Otherwise only the next two, in half the time playback needs to
+        // reach them: a deadline that's always due keeps a piece on
+        // libtorrent's slow time-critical path.
+        bool thin = ready < s->estimated_bitrate_bps * 10.0;
+        double ms_per_piece = s->piece_length * 1000.0 / std::max(s->estimated_bitrate_bps, 1.0f);
+        for (int i = 0; i < std::min(window, thin ? 17 : 2) && from + i <= s->end_piece; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(s->piece_mu);
+                if (s->pieces_have.count(from + i)) continue;
+            }
+            int ms = thin ? i * 80
+                          : (int)std::clamp((i + 1) * ms_per_piece * 0.5, 1000.0, 30000.0);
+            s->handle.set_piece_deadline(lt::piece_index_t(from + i), ms);
+        }
+    } catch (...) {}
+}
+
 // ── piece waiting — port of blocking read in TorrServer's Reader.Read ────────
 // blocks until piece is downloaded and verified — zero CPU polling
 
@@ -1347,7 +1440,7 @@ static int send_all(socket_t sock, const char* data, int len) {
 //
 // lt2http reads directly from libtorrent storage — no intermediate cache.
 // For each piece: wait until downloaded (have_piece), read via read_piece,
-// send to socket. Only prioritize current piece + 2 ahead.
+// send to socket. move_window() keeps the pieces ahead downloading.
 // This eliminates the complex async cache pipeline that caused seek delays.
 static bool serve_range(StreamEngine* s, TorrReader* reader, socket_t cli,
                         int64_t range_start, int64_t range_end) {
@@ -1376,8 +1469,9 @@ static bool serve_range(StreamEngine* s, TorrReader* reader, socket_t cli,
         int64_t send_end = std::min(range_end, pfend);
         if (send_end < sbeg) { cursor = pfend + 1; continue; }
 
-        // ── lt2http pattern: prioritize current + 2 ahead, then wait ──
-        // Like lt2http's Reader::wait_for_piece → prioritize_pieces(start, start+2)
+        // Reads of the container index at the end aren't where playback is.
+        if (!is_tail) move_window(s, p);
+
         bool have_it = false;
         {
             std::lock_guard<std::mutex> lk(s->piece_mu);
@@ -1385,40 +1479,44 @@ static bool serve_range(StreamEngine* s, TorrReader* reader, socket_t cli,
         }
 
         if (!have_it) {
-            // Wider deadline pipeline: current + 16 pieces with stagger.
-            // The deadline picker orders by deadline, so i=0 still gets
-            // priority — the extra entries just keep peer request queues
-            // full so the swarm doesn't idle between piece completions.
-            // (Previous current+2 window was below libtorrent's own
-            //  request pipeline depth → peers sat idle after each piece.)
-            constexpr int PIPELINE_AHEAD = 16;
-            TB_LOG("serve_range: piece=%d not ready, prioritizing p..p+%d", p, PIPELINE_AHEAD);
-            try {
-                s->handle.piece_priority(lt::piece_index_t(p), lt::top_priority);
-                s->handle.set_piece_deadline(lt::piece_index_t(p), 0);
-            } catch (...) {}
-            for (int i = 1; i <= PIPELINE_AHEAD && p + i <= s->end_piece; ++i) {
+            // The window already covers playback; index reads ask for the rest
+            // of the file themselves.
+            for (int i = 0; is_tail && i <= 16 && p + i <= s->end_piece; ++i) {
                 bool have_next = false;
                 { std::lock_guard<std::mutex> lk(s->piece_mu); have_next = s->pieces_have.count(p+i) > 0; }
-                if (!have_next) {
-                    try {
-                        // First two stay at top, rest at priority 6
-                        auto pri = (i <= 2) ? lt::top_priority : lt::download_priority_t(6);
-                        s->handle.piece_priority(lt::piece_index_t(p+i), pri);
-                        s->handle.set_piece_deadline(lt::piece_index_t(p+i), i * 80);
-                    } catch (...) {}
-                }
+                if (have_next) continue;
+                try {
+                    s->handle.piece_priority(lt::piece_index_t(p+i),
+                        i <= 2 ? lt::top_priority : lt::download_priority_t(6));
+                    s->handle.set_piece_deadline(lt::piece_index_t(p+i), i * 80);
+                } catch (...) {}
             }
 
             // Wait for piece — like lt2http's sleep_for(300ms) polling loop
             // but using condition variable for zero-latency wakeup
             TB_LOG("serve_range: WAITING for piece=%d", p);
             std::unique_lock<std::mutex> lk(s->piece_mu);
-            bool ok = s->piece_cv.wait_for(lk, chr::seconds(180), [&] {
+            auto arrived = [&] {
                 return !s->active.load()
                     || s->seek_generation.load() != my_gen
                     || s->pieces_have.count(p) > 0;
-            });
+            };
+            bool ok = false, rescued = is_tail;
+            for (int waited = 0; !ok && waited < 720; ++waited) {
+                ok = s->piece_cv.wait_for(lk, chr::milliseconds(250), arrived);
+                if (ok || rescued) continue;
+                lk.unlock();
+                int rate = 0;
+                try { rate = s->handle.status(lt::status_flags_t{}).download_payload_rate; } catch (...) {}
+                if (piece_stuck((waited + 1) * 250LL, s->piece_length, rate)) {
+                    // Four pieces or 4 MB, whichever is less; the next piece
+                    // the reader enters opens the full window again.
+                    int few = std::clamp(4 * 1024 * 1024 / std::max(s->piece_length, 1), 1, 4);
+                    move_window(s, p, true, few);
+                    rescued = true;
+                }
+                lk.lock();
+            }
 
             if (!s->active.load() || s->seek_generation.load() != my_gen) {
                 TB_LOG("serve_range: ABORT piece=%d gen_now=%d my_gen=%d", p, s->seek_generation.load(), my_gen);
@@ -1507,6 +1605,11 @@ static bool serve_range(StreamEngine* s, TorrReader* reader, socket_t cli,
                 try {
                     s->handle.piece_priority(lt::piece_index_t(old_p), lt::dont_download);
                 } catch (...) {}
+                // Prefetched reads were served from the cache; drop their copy.
+                {
+                    std::lock_guard<std::mutex> rlk(s->read_mu);
+                    s->read_results.erase(old_p);
+                }
                 // Release cache memory for evicted piece
                 if (s->cache) {
                     auto* cp = s->cache->get_piece(old_p);
@@ -1627,10 +1730,7 @@ static void handle_connection(StreamEngine* s, socket_t cli, int reader_id) {
             // PiecePriorityNone. Then setLoadPriority() sets pieces near reader
             // to descending priorities (Now/Next/Readahead/High/Normal).
             //
-            // On seek we use clear_piece_deadlines() + selective pair-based
-            // prioritize_pieces() + fresh deadlines on the seek target.
-            // This stops old time-critical picks without disrupting peer
-            // connections (unlike batch-resetting ALL pieces to dont_download).
+            // On seek move_window() does the same in one step.
             int64_t old_head = s->read_head.load();
             bool is_tail_req = (rstart > fsz - s->piece_length * 10);
             TB_LOG("handle_conn: rstart=%lld rend=%lld old_head=%lld is_tail=%d",
@@ -1676,27 +1776,9 @@ static void handle_connection(StreamEngine* s, socket_t cli, int reader_id) {
                 int seek_piece = std::clamp(s->byte_to_piece(rstart),
                                             s->start_piece, s->end_piece);
                 try {
-                    // Minimal seek path — just unblock the picker, then let
-                    // serve_range do its normal 16-piece + 80ms gradient on
-                    // the very first piece it processes.
-                    //
-                    // Previous version did prioritize_pieces(full_vec) +
-                    // 4-piece window + 300ms stagger. That fought serve_range
-                    // (which immediately wanted 16 pieces) and added 1.2s of
-                    // artificial seek latency from the stagger alone.
-                    //
-                    // Keep this path tiny:
-                    //   1. clear deadlines (cancels old time-critical picks
-                    //      → cancel_non_critical patch fires immediately)
-                    //   2. fire ONE deadline on the seek target so the
-                    //      picker pivots NOW, before the first serve_range
-                    //      iteration runs (~1ms later)
-                    //   3. force-resume in case the torrent went to seeding
-                    s->handle.clear_piece_deadlines();
-                    s->handle.piece_priority(
-                        lt::piece_index_t(seek_piece), lt::top_priority);
-                    s->handle.set_piece_deadline(
-                        lt::piece_index_t(seek_piece), 0);
+                    // Move the window now, before serve_range's first read, and
+                    // force-resume in case the torrent went to seeding.
+                    move_window(s, seek_piece, true);
                     s->handle.resume();
                     // If the seek target is already on disk, kick a read
                     // immediately so serve_range's read_piece_data returns
@@ -1897,12 +1979,30 @@ static void preload_stream(StreamEngine* s, int64_t preload_bytes) {
 
     int64_t reader_end_start = s->file_size - startend;
 
+    // The player is already reading (it paused, or is still buffering): fill on
+    // from where it is, up to preload_bytes ahead. Filling from the start of
+    // the file, one piece at a time, added nothing to the buffer.
+    if (s->window_from.load() >= 0) {
+        int head = std::clamp(s->byte_to_piece(s->read_head.load()), s->start_piece, s->end_piece);
+        int limit = (int)std::min<int64_t>(s->end_piece,
+            head + preload_bytes / std::max(s->piece_length, 1));
+        int p = head;
+        {
+            std::lock_guard<std::mutex> lk(s->piece_mu);
+            while (p <= limit && s->pieces_have.count(p)) ++p;
+        }
+        if (p <= limit) move_window(s, p);
+        s->preloading.store(false);
+        return;
+    }
+
     // head preload — port of main preload section
     int head_piece = s->start_piece;
     int head_end_piece = s->byte_to_piece(reader_start_end);
     head_end_piece = std::min(head_end_piece, s->end_piece);
 
-    for (int p = head_piece; p <= head_end_piece && s->active.load() && s->preloading.load(); ++p) {
+    for (int p = head_piece; p <= head_end_piece && s->active.load() && s->preloading.load()
+                         && s->window_from.load() < 0; ++p) {
         // wait for piece data in cache (alert thread eagerly pre-fetches)
         if (!wait_for_piece(s, p, 30000)) break;
         // small extra wait for cache buffer if needed
@@ -1919,7 +2019,8 @@ static void preload_stream(StreamEngine* s, int64_t preload_bytes) {
         int tail_piece = s->byte_to_piece(reader_end_start);
         tail_piece = std::max(tail_piece, s->start_piece);
 
-        for (int p = tail_piece; p <= s->end_piece && s->active.load() && s->preloading.load(); ++p) {
+        for (int p = tail_piece; p <= s->end_piece && s->active.load() && s->preloading.load()
+                             && s->window_from.load() < 0; ++p) {
             if (!wait_for_piece(s, p, 30000)) break;
             for (int w = 0; w < 50 && s->active.load(); ++w) {
                 auto* cp = s->cache ? s->cache->get_piece(p) : nullptr;

@@ -27,6 +27,8 @@ class StreamHttpServer(
     private val fileSize: Long,
     /** Called when the player's read position enters a new piece (drives read-ahead). */
     private val onReadPiece: (Int) -> Unit = {},
+    /** Blocked this many ms on a piece; true when it was handled (asked once per wait). */
+    private val onStuck: (Int, Long) -> Boolean = { _, _ -> false },
     /** The player jumped to another part of the file (seek or resume). */
     private val onSeek: (Int) -> Unit = {},
 ) {
@@ -42,6 +44,8 @@ class StreamHttpServer(
     /** Where the player's reading stands (byte after the last one sent). */
     @Volatile private var servedPos = -1L
     @Volatile private var startedAtMs = 0L
+    /** Pieces known to be on disk: read in 256 KB steps, each asked libtorrent again. */
+    private val ready = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     /** Bumped when the user seeks: requests stuck waiting for a piece give up. */
     private val abortWaits = AtomicLong(0)
 
@@ -181,6 +185,14 @@ class StreamHttpServer(
         }
     }
 
+    /**
+     * havePiece() turns true once a piece passes its hash check, which can be
+     * before its last blocks are written: reading then returned zeros. It
+     * leaves the download queue only when it's all on disk.
+     */
+    private fun onDisk(live: TorrentHandle, piece: Int): Boolean =
+        live.havePiece(piece) && live.getDownloadQueue().none { it.pieceIndex() == piece }
+
     private fun geometry(): Geometry? {
         geometry?.let { return it }
         val handle = handleProvider()?.takeIf { it.isValid } ?: return null
@@ -209,10 +221,13 @@ class StreamHttpServer(
             lastReadPiece = first
             runCatching { onReadPiece(first) }
         }
+        if ((first..last).all { it in ready }) return gen == generation.get()
         val waitStart = System.currentTimeMillis()
         val abortAt = abortWaits.get()
         val deadline = waitStart + 120_000L
         var nextUrge = 0L
+        var nextStuckCheck = waitStart + 250L
+        var rescued = false
         while (System.currentTimeMillis() < deadline && running.get()) {
             if (gen != generation.get() || abortWaits.get() != abortAt) return false
             val live = handleProvider()?.takeIf { it.isValid } ?: return false
@@ -222,10 +237,14 @@ class StreamHttpServer(
             for (p in first..last) {
                 // Default false — sparse/preallocated files look "present" on disk
                 // even when the piece hasn't arrived; never treat a failed probe as had.
-                if (runCatching { live.havePiece(p) }.getOrDefault(false)) continue
+                if (p in ready) continue
+                if (runCatching { onDisk(live, p) }.getOrDefault(false)) {
+                    ready.add(p)
+                    continue
+                }
                 missing = true
                 // The player is blocked on this piece: make it the most urgent.
-                // Re-assert every 2 s, not every poll (each priority change
+                // Re-assert every second, not every poll (each priority change
                 // re-sorts libtorrent's piece picker). A 1 s deadline, not 0: a
                 // deadline that's always due kept the piece on libtorrent's slow
                 // time-critical path.
@@ -241,7 +260,12 @@ class StreamHttpServer(
                 if (waited >= 1_000L) AppLog.i(TAG, "player waited ${waited}ms for piece $first")
                 return true
             }
-            if (urge) nextUrge = now + 2_000L
+            if (urge) nextUrge = now + 1_000L
+            if (!rescued && moveWindow && now >= nextStuckCheck) {
+                nextStuckCheck = now + 250L
+                val stuck = (first..last).firstOrNull { it !in ready } ?: first
+                rescued = runCatching { onStuck(stuck, now - waitStart) }.getOrDefault(false)
+            }
             // Short sleep — the player is blocked on this read; wake ASAP when pieces land.
             Thread.sleep(40)
         }

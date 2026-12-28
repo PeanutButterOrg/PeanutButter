@@ -14,6 +14,10 @@ class LocalTorrentEngine {
   LocalTorrentEngine._();
   static final LocalTorrentEngine instance = LocalTorrentEngine._();
 
+  /// Peers per stream. 25 left well-seeded swarms at ~1 MB/s; 200 spread the
+  /// first pieces over too many slow peers.
+  static const _maxPeers = 120;
+
   bool _ready = false;
   bool _nativeUnavailable = false;
   int? _torrentId;
@@ -271,13 +275,11 @@ class LocalTorrentEngine {
         maxCacheBytes: 512 * 1024 * 1024,
       );
       _streamId = stream.id;
-      // Cap per-torrent peers. 200 fans requests across slow peers and stalls
-      // the head pieces; 25 left well-seeded swarms at ~1 MB/s.
       engine.setCacheSettings(
         stream.id,
         capacity: 512 * 1024 * 1024,
         readAheadPct: 95,
-        connectionsLimit: 50,
+        connectionsLimit: _maxPeers,
       );
       engine.preloadStream(stream.id, preloadBytes: 32 * 1024 * 1024);
       try {
@@ -566,7 +568,7 @@ class LocalTorrentEngine {
         sid,
         capacity: 512 * 1024 * 1024,
         readAheadPct: 95,
-        connectionsLimit: 50,
+        connectionsLimit: _maxPeers,
       );
       final fileSize = stream?.fileSize ?? 0;
       final url = stream?.url ?? '';
